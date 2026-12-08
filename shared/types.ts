@@ -1,11 +1,13 @@
 export type UserRole = 'host' | 'participant';
 
-export type GameStatus = 'waiting' | 'active' | 'ended';
+export type GameStatus = 'waiting' | 'active' | 'paused' | 'ended';
 
 export type VoteOption = 'A' | 'B';
 
 export type HostActionType =
   | 'start_game'
+  | 'pause_game'
+  | 'resume_game'
   | 'open_voting'
   | 'close_voting'
   | 'reveal_results'
@@ -14,27 +16,31 @@ export type HostActionType =
   | 'hide_names'
   | 'next_round'
   | 'end_game'
-  | 'reset_game';
+  | 'reset_game'
+  | 'delete_room';
 
 export interface UserProfile {
   id: string;
   displayName: string;
   role: UserRole;
+  roomCode: string;
   joinedAt: string;
+  /** True when another participant already used the exact same display name */
+  nameAdjusted?: boolean;
 }
 
-export interface HostSetupStatus {
-  /** True when HOST_PASSCODE env var is set or a host already claimed this session */
-  hostClaimed: boolean;
-  /** True when controlled by server HOST_PASSCODE environment variable */
-  envPasscodeSet: boolean;
-  /** Total currently joined participants (count only — never names) */
-  participantCount: number;
-  gameStatus: GameStatus;
+export interface RoomMeta {
+  exists: boolean;
+  roomCode: string;
+  status?: GameStatus;
+  participantCount?: number;
+  connectedCount?: number;
+  expiresAt?: string;
 }
 
 export interface GameSession {
   id: string;
+  roomCode: string;
   title: string;
   status: GameStatus;
   currentRound: number;
@@ -42,6 +48,9 @@ export interface GameSession {
   resultsVisible: boolean;
   namesVisible: boolean;
   totalRounds: number;
+  participantCount: number;
+  connectedCount: number;
+  expiresAt: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,8 +83,8 @@ export interface MyVote {
 }
 
 /**
- * Strictly sanitized payload sent to participants.
- * NEVER includes other participants' names or individual vote choices.
+ * Strictly sanitized payload sent to participants over WebSocket.
+ * NEVER includes other participants' names, tokens, or individual vote choices.
  */
 export interface ParticipantGameState {
   profile: {
@@ -109,6 +118,7 @@ export interface RevealedParticipant {
   id: string;
   displayName: string;
   joinedAt: string;
+  online: boolean;
   hasVotedCurrentRound: boolean;
   totalRoundsVoted: number;
 }
@@ -119,6 +129,7 @@ export interface HostDashboardState {
   currentQuestion: Question | null;
   stats: {
     totalParticipants: number;
+    connectedParticipants: number;
     votedCurrentRound: number;
     remainingCurrentRound: number;
     participationPercent: number;
@@ -128,7 +139,7 @@ export interface HostDashboardState {
   currentResults: RoundAggregate | null;
   /**
    * Explicitly `null` whenever session.namesVisible === false so participant names
-   * are never transmitted over the network before the host clicks "Reveal Names".
+   * are never transmitted over WebSockets before the host clicks "Reveal Names".
    */
   revealedParticipants: RevealedParticipant[] | null;
 }

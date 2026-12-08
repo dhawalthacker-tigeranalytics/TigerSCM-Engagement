@@ -1,56 +1,112 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { motion } from 'motion/react';
-import { AlertCircle, ArrowRight, Scale, Shield } from 'lucide-react';
+import { AlertCircle, ArrowRight, Plus, Scale } from 'lucide-react';
+import { normalizeRoomCode, ROOM_CODE_REGEX } from '../../shared/protocol.ts';
 import {
   GAME_SUBTITLE,
   GAME_TITLE,
   OFFICE_EDITION_QUESTIONS,
-} from '../../shared/questions';
-import type { HostSetupStatus } from '../../shared/types';
+} from '../../shared/questions.ts';
+import type { RoomMeta } from '../../shared/types.ts';
 import heroIllustration from '../assets/images/office_dilemma_hero_1796716449649.jpg';
+import { fetchRoomMeta } from '../lib/api.ts';
+
+export type JoinTab = 'join' | 'create';
 
 interface JoinScreenProps {
-  status: HostSetupStatus | null;
-  joining: boolean;
+  activeTab: JoinTab;
+  onTabChange: (tab: JoinTab) => void;
+  initialRoomCode: string;
+  busy: boolean;
   error: string | null;
-  onJoin: (displayName: string) => Promise<void>;
-  onOpenHostModal: () => void;
+  notice: string | null;
+  onJoinRoom: (roomCode: string, displayName: string) => Promise<void>;
+  onCreateRoom: (displayName?: string) => Promise<void>;
 }
 
 export function JoinScreen({
-  status,
-  joining,
+  activeTab,
+  onTabChange,
+  initialRoomCode,
+  busy,
   error,
-  onJoin,
-  onOpenHostModal,
+  notice,
+  onJoinRoom,
+  onCreateRoom,
 }: JoinScreenProps) {
-  const [name, setName] = useState('');
+  const [roomCode, setRoomCode] = useState(() => normalizeRoomCode(initialRoomCode));
+  const [displayName, setDisplayName] = useState('');
+  const [hostName, setHostName] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [roomMeta, setRoomMeta] = useState<RoomMeta | null>(null);
+  const [checkingRoom, setCheckingRoom] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
 
-  const handleSubmit = async (e: FormEvent) => {
+  useEffect(() => {
+    const normalized = normalizeRoomCode(initialRoomCode);
+    if (normalized) {
+      setRoomCode(normalized);
+    }
+  }, [initialRoomCode]);
+
+  // Single one-shot room preview lookup when a valid 6-character code is entered (NO polling!)
+  useEffect(() => {
+    if (activeTab !== 'join' || !ROOM_CODE_REGEX.test(roomCode)) {
+      setRoomMeta(null);
+      setCheckingRoom(false);
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingRoom(true);
+    fetchRoomMeta(roomCode)
+      .then((meta) => {
+        if (!cancelled) setRoomMeta(meta);
+      })
+      .catch(() => {
+        if (!cancelled) setRoomMeta(null);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingRoom(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, roomCode]);
+
+  const handleJoinSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const trimmed = name.replace(/\s+/g, ' ').trim();
-    if (trimmed.length < 2) {
-      setLocalError('Please enter your name (at least 2 characters).');
+    const cleanedCode = normalizeRoomCode(roomCode);
+    const cleanedName = displayName.replace(/\s+/g, ' ').trim();
+
+    if (!ROOM_CODE_REGEX.test(cleanedCode)) {
+      setLocalError('Enter a valid 6-character room code (ask your host for the code).');
+      return;
+    }
+    if (cleanedName.length < 2) {
+      setLocalError('Please enter your display name (at least 2 characters).');
       return;
     }
     setLocalError(null);
-    await onJoin(trimmed);
+    await onJoinRoom(cleanedCode, cleanedName);
+  };
+
+  const handleCreateSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanedHost = hostName.replace(/\s+/g, ' ').trim();
+    if (cleanedHost.length > 0 && cleanedHost.length < 2) {
+      setLocalError('Host name must be at least 2 characters, or leave it blank.');
+      return;
+    }
+    setLocalError(null);
+    await onCreateRoom(cleanedHost || undefined);
   };
 
   const displayError = localError ?? error;
 
-  const gameHint =
-    status?.gameStatus === 'active'
-      ? 'Game in progress — jump right in'
-      : status?.gameStatus === 'ended'
-        ? 'Final results are up'
-        : 'Lobby open';
-
   return (
     <main className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8 lg:py-16">
-      {/* Balanced 2-Column Editorial Hero */}
       <section className="grid grid-cols-1 items-stretch gap-8 lg:grid-cols-12 lg:gap-12">
         <motion.div
           initial={{ opacity: 0, y: 12 }}
@@ -59,95 +115,206 @@ export function JoinScreen({
           className="flex flex-col justify-center lg:col-span-6"
         >
           <p className="text-sm font-medium text-[#4b5563]">
-            Supply Chain Consulting{' '}
-            <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span> Team Connect
-            {status && (
-              <>
-                <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span>
-                <span className="font-mono text-xs tabular-nums text-[#0e1116]">
-                  {status.participantCount} joined
-                </span>
-              </>
-            )}
+            Team Connect <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span> Live
+            Multiplayer <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span> 5 Rounds
           </p>
 
           <h1 className="mt-4 font-display text-4xl font-bold leading-[1.08] tracking-tight text-[#0e1116] sm:text-5xl">
             {GAME_TITLE}
           </h1>
 
-          <p className="mt-4 max-w-xl text-lg leading-relaxed text-[#4b5563]">
+          <p className="mt-3.5 max-w-xl text-lg leading-relaxed text-[#4b5563]">
             “{GAME_SUBTITLE}”
           </p>
 
-          <p className="mt-2.5 max-w-lg text-sm leading-relaxed text-[#64748b]">
-            Five rapid-fire office dilemmas, one locked vote per round, and live anonymous team
-            splits. Just type your name and start playing.
-          </p>
+          {notice && (
+            <div className="mt-5 max-w-md rounded-xl border border-[#e2e6ec] bg-white px-4 py-3 text-sm text-[#374151]">
+              {notice}
+            </div>
+          )}
 
-          <form onSubmit={handleSubmit} className="mt-8 max-w-md space-y-3" noValidate>
-            <div>
-              <label
-                htmlFor="participant-name"
-                className="block text-xs font-semibold text-[#0e1116]"
+          {/* Segmented interactive mode switch: Join a room | Create a room */}
+          <div className="mt-7 max-w-md">
+            <div
+              className="grid grid-cols-2 rounded-xl bg-[#e8ecf1] p-1"
+              role="tablist"
+              aria-label="Play mode"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'join'}
+                onClick={() => {
+                  onTabChange('join');
+                  setLocalError(null);
+                }}
+                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-semibold whitespace-nowrap transition-colors ${
+                  activeTab === 'join'
+                    ? 'bg-white text-[#0e1116] shadow-xs'
+                    : 'text-[#4b5563] hover:text-[#0e1116]'
+                }`}
               >
-                Your name
-              </label>
-              <div className="mt-1.5 flex flex-col gap-2.5 sm:flex-row">
-                <input
-                  id="participant-name"
-                  name="displayName"
-                  type="text"
-                  autoComplete="name"
-                  autoFocus
-                  maxLength={50}
-                  value={name}
-                  onChange={(e) => {
-                    setName(e.target.value);
-                    if (localError) setLocalError(null);
-                  }}
-                  disabled={joining}
-                  placeholder="e.g., Priya Sharma"
-                  className="min-h-[50px] flex-1 rounded-xl border border-[#d5dbe3] bg-white px-4 py-3 text-base text-[#0e1116] placeholder:text-[#94a3b8] transition-colors focus:border-[#d94e00] focus:outline-none disabled:opacity-60"
-                />
+                Join Game
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'create'}
+                onClick={() => {
+                  onTabChange('create');
+                  setLocalError(null);
+                }}
+                className={`min-h-[40px] rounded-lg px-4 py-2 text-sm font-semibold whitespace-nowrap transition-colors ${
+                  activeTab === 'create'
+                    ? 'bg-white text-[#0e1116] shadow-xs'
+                    : 'text-[#4b5563] hover:text-[#0e1116]'
+                }`}
+              >
+                Host New Room
+              </button>
+            </div>
+
+            {activeTab === 'join' ? (
+              <form onSubmit={handleJoinSubmit} className="mt-5 space-y-4" noValidate>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-12">
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="room-code-input"
+                      className="block text-xs font-semibold text-[#0e1116]"
+                    >
+                      Room code
+                    </label>
+                    <input
+                      id="room-code-input"
+                      name="roomCode"
+                      type="text"
+                      inputMode="text"
+                      autoCapitalize="characters"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      maxLength={6}
+                      value={roomCode}
+                      onChange={(e) => {
+                        setRoomCode(normalizeRoomCode(e.target.value));
+                        if (localError) setLocalError(null);
+                      }}
+                      disabled={busy}
+                      placeholder="K7M9P2"
+                      className="mt-1.5 min-h-[48px] w-full rounded-xl border border-[#d5dbe3] bg-white px-3.5 py-2.5 font-mono text-base font-semibold tracking-[0.18em] text-[#0e1116] uppercase placeholder:font-normal placeholder:tracking-[0.12em] placeholder:text-[#94a3b8] focus:border-[#d94e00] focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-7">
+                    <label
+                      htmlFor="participant-name-input"
+                      className="block text-xs font-semibold text-[#0e1116]"
+                    >
+                      Your display name
+                    </label>
+                    <input
+                      id="participant-name-input"
+                      name="displayName"
+                      type="text"
+                      autoComplete="nickname"
+                      autoFocus={Boolean(initialRoomCode)}
+                      maxLength={40}
+                      value={displayName}
+                      onChange={(e) => {
+                        setDisplayName(e.target.value);
+                        if (localError) setLocalError(null);
+                      }}
+                      disabled={busy}
+                      placeholder="e.g., Priya Sharma"
+                      className="mt-1.5 min-h-[48px] w-full rounded-xl border border-[#d5dbe3] bg-white px-3.5 py-2.5 text-base text-[#0e1116] placeholder:text-[#94a3b8] focus:border-[#d94e00] focus:outline-none disabled:opacity-60"
+                    />
+                  </div>
+                </div>
+
+                {/* Live one-shot room preview line (zero polling) */}
+                {ROOM_CODE_REGEX.test(roomCode) && !checkingRoom && roomMeta && (
+                  <p
+                    className={`text-xs font-medium ${
+                      roomMeta.exists ? 'text-[#15803d]' : 'text-[#b45309]'
+                    }`}
+                  >
+                    {roomMeta.exists
+                      ? `Room ${roomMeta.roomCode} found · ${roomMeta.participantCount ?? 0} joined · ${
+                          roomMeta.status === 'active'
+                            ? 'Game in progress'
+                            : roomMeta.status === 'paused'
+                              ? 'Paused'
+                              : roomMeta.status === 'ended'
+                                ? 'Final results shown'
+                                : 'Waiting in lobby'
+                        }`
+                      : `No active room found for code ${roomMeta.roomCode}.`}
+                  </p>
+                )}
+
                 <button
                   type="submit"
-                  disabled={joining || name.trim().length === 0}
-                  className="inline-flex min-h-[50px] items-center justify-center gap-2 rounded-xl bg-[#d94e00] px-6 py-3 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#b84200] disabled:bg-[#cbd5e1] disabled:text-[#64748b]"
+                  disabled={busy || roomCode.length < 6 || displayName.trim().length < 2}
+                  className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#d94e00] px-6 py-3 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#b84200] disabled:bg-[#cbd5e1] disabled:text-[#64748b]"
                 >
-                  <span>{joining ? 'Joining…' : 'Join Game'}</span>
-                  {!joining && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
+                  <span>{busy ? 'Joining room…' : 'Join Game'}</span>
+                  {!busy && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
                 </button>
-              </div>
-            </div>
+
+                <p className="text-xs text-[#64748b]">
+                  No account, email, or password required · Duplicate names are numbered
+                  automatically.
+                </p>
+              </form>
+            ) : (
+              <form onSubmit={handleCreateSubmit} className="mt-5 space-y-4" noValidate>
+                <div>
+                  <label
+                    htmlFor="host-name-input"
+                    className="block text-xs font-semibold text-[#0e1116]"
+                  >
+                    Host name <span className="font-normal text-[#64748b]">(optional)</span>
+                  </label>
+                  <input
+                    id="host-name-input"
+                    name="hostName"
+                    type="text"
+                    maxLength={40}
+                    value={hostName}
+                    onChange={(e) => {
+                      setHostName(e.target.value);
+                      if (localError) setLocalError(null);
+                    }}
+                    disabled={busy}
+                    placeholder="e.g., Host"
+                    className="mt-1.5 min-h-[48px] w-full rounded-xl border border-[#d5dbe3] bg-white px-3.5 py-2.5 text-base text-[#0e1116] placeholder:text-[#94a3b8] focus:border-[#0e1116] focus:outline-none disabled:opacity-60"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="inline-flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-[#0e1116] px-6 py-3 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#1f2937] disabled:opacity-60"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>{busy ? 'Creating room…' : 'Create Room & Get Code'}</span>
+                </button>
+
+                <p className="text-xs text-[#64748b]">
+                  Generates a unique 6-character room code and secure host control token. Inactive
+                  rooms auto-delete after 2 hours.
+                </p>
+              </form>
+            )}
 
             {displayError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-sm text-[#991b1b]"
+                className="mt-4 flex items-start gap-2 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-3.5 py-2.5 text-sm text-[#991b1b]"
               >
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{displayError}</span>
               </div>
             )}
-
-            <p className="text-xs text-[#64748b]">
-              {gameHint} · No login required · Individual A/B votes stay anonymous.
-            </p>
-          </form>
-
-          <div className="mt-7 border-t border-[#e2e6ec] pt-5">
-            <button
-              type="button"
-              onClick={onOpenHostModal}
-              className="inline-flex min-h-[40px] items-center gap-2 text-xs font-semibold text-[#4b5563] underline-offset-4 transition-colors hover:text-[#0e1116] hover:underline"
-            >
-              <Shield className="h-3.5 w-3.5 text-[#d94e00]" aria-hidden="true" />
-              <span>
-                {status?.hostClaimed
-                  ? 'Running this session? Sign in to Host Console'
-                  : 'Running this session? Start as Host'}
-              </span>
-            </button>
           </div>
         </motion.div>
 
@@ -184,7 +351,7 @@ export function JoinScreen({
             Today’s five rounds
           </h2>
           <span className="font-mono text-xs tabular-nums text-[#64748b]">
-            5–10 min · Live splits
+            5–10 min · Anonymous voting
           </span>
         </div>
 

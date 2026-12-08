@@ -8,51 +8,62 @@ import {
   EyeOff,
   Flag,
   Lock,
+  Pause,
   Play,
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   Unlock,
   Users,
 } from 'lucide-react';
-import type { HostActionType, HostDashboardState } from '../../shared/types';
-import { ConfirmModal } from './ConfirmModal';
-import { ResultsChart } from './ResultsChart';
-import { RoundProgress } from './RoundProgress';
+import type { HostActionType, HostDashboardState } from '../../shared/types.ts';
+import { ConfirmModal } from './ConfirmModal.tsx';
+import { ResultsChart } from './ResultsChart.tsx';
+import { RoundProgress } from './RoundProgress.tsx';
 
 interface HostDashboardProps {
   data: HostDashboardState;
-  busyAction: HostActionType | null;
+  connectionStatus: 'connecting' | 'connected' | 'reconnecting';
   actionError: string | null;
-  realtimeConnected: boolean;
-  onAction: (action: HostActionType, options?: { clearParticipants?: boolean }) => Promise<void>;
-  onRefresh: () => void;
+  onAction: (action: HostActionType, options?: { clearParticipants?: boolean }) => void;
+  onSync: () => void;
 }
 
 type RosterFilter = 'all' | 'voted' | 'pending';
+type ConfirmKind = 'end_game' | 'reset_game' | 'delete_room' | null;
 
 export function HostDashboard({
   data,
-  busyAction,
+  connectionStatus,
   actionError,
-  realtimeConnected,
   onAction,
-  onRefresh,
+  onSync,
 }: HostDashboardProps) {
-  const { session, questions, currentQuestion, stats, roundResults, currentResults, revealedParticipants } =
-    data;
+  const {
+    session,
+    questions,
+    currentQuestion,
+    stats,
+    roundResults,
+    currentResults,
+    revealedParticipants,
+  } = data;
 
-  const [confirmKind, setConfirmKind] = useState<'end_game' | 'reset_game' | null>(null);
+  const [confirmKind, setConfirmKind] = useState<ConfirmKind>(null);
   const [clearParticipantsOnReset, setClearParticipantsOnReset] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [rosterSearch, setRosterSearch] = useState('');
   const [rosterFilter, setRosterFilter] = useState<RosterFilter>('all');
 
-  const isBusy = busyAction !== null;
   const isWaiting = session.status === 'waiting';
   const isActive = session.status === 'active';
+  const isPaused = session.status === 'paused';
   const isEnded = session.status === 'ended';
+  const isInPlay = isActive || isPaused;
   const isFinalRound = session.currentRound >= session.totalRounds;
+  const offline = connectionStatus !== 'connected';
 
   const filteredParticipants = useMemo(() => {
     if (!revealedParticipants) return [];
@@ -65,9 +76,20 @@ export function HostDashboard({
     });
   }, [revealedParticipants, rosterSearch, rosterFilter]);
 
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(session.roomCode);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Clipboard blocked in restricted frame
+    }
+  };
+
   const handleCopyJoinLink = async () => {
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/`);
+      const inviteUrl = `${window.location.origin}/?room=${encodeURIComponent(session.roomCode)}`;
+      await navigator.clipboard.writeText(inviteUrl);
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {
@@ -75,34 +97,61 @@ export function HostDashboard({
     }
   };
 
-  const handleConfirmed = async () => {
+  const handleConfirmed = () => {
     if (!confirmKind) return;
     const action = confirmKind;
     const clearRoster = action === 'reset_game' ? clearParticipantsOnReset : undefined;
     setConfirmKind(null);
     setClearParticipantsOnReset(false);
-    await onAction(action, clearRoster !== undefined ? { clearParticipants: clearRoster } : undefined);
+    onAction(action, clearRoster !== undefined ? { clearParticipants: clearRoster } : undefined);
   };
 
-  const disabledAll = isBusy;
+  const statusLabel = isWaiting
+    ? 'Waiting'
+    : isPaused
+      ? 'Paused'
+      : isActive
+        ? 'Active'
+        : 'Ended';
 
   return (
     <main className="mx-auto max-w-6xl space-y-8 px-4 py-8 text-[#f1f5f9] sm:px-6 lg:px-8 lg:py-10">
-      {/* Header Title & Live State Summary */}
-      <div className="flex flex-col justify-between gap-4 border-b border-[#24324d] pb-6 md:flex-row md:items-end">
+      {/* Header Title, Prominent Room Code & Share Actions */}
+      <div className="flex flex-col justify-between gap-5 border-b border-[#24324d] pb-6 lg:flex-row lg:items-end">
         <div>
           <p className="text-xs font-medium text-[#94a3b8]">
             Host Console <span aria-hidden="true" className="mx-1.5 text-[#475569]">·</span>{' '}
             {session.title}
           </p>
-          <h1 className="mt-1.5 font-display text-3xl font-bold tracking-tight text-white">
-            Live Session Controls
-          </h1>
+          <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-2">
+            <h1 className="font-display text-3xl font-bold tracking-tight text-white">
+              Room{' '}
+              <span className="font-mono tracking-[0.14em] text-[#fb923c]">
+                {session.roomCode}
+              </span>
+            </h1>
+            <button
+              type="button"
+              onClick={handleCopyCode}
+              className="inline-flex min-h-[32px] items-center gap-1.5 text-xs font-medium text-[#cbd5e1] underline-offset-4 transition-colors hover:text-white hover:underline"
+            >
+              {copiedCode ? (
+                <Check className="h-3.5 w-3.5 text-[#4ade80]" aria-hidden="true" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              {copiedCode ? 'Code copied' : 'Copy code'}
+            </button>
+          </div>
           <div className="mt-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#94a3b8]">
             <span>
               Status:{' '}
-              <strong className="font-semibold text-white">
-                {isWaiting ? 'Waiting' : isActive ? 'Active' : 'Ended'}
+              <strong
+                className={`font-semibold ${
+                  isPaused ? 'text-[#fbbf24]' : isActive ? 'text-[#4ade80]' : 'text-white'
+                }`}
+              >
+                {statusLabel}
               </strong>
             </span>
             <span aria-hidden="true" className="text-[#475569]">·</span>
@@ -110,10 +159,10 @@ export function HostDashboard({
               Voting:{' '}
               <strong
                 className={`font-semibold ${
-                  session.votingOpen ? 'text-[#4ade80]' : 'text-[#cbd5e1]'
+                  session.votingOpen && isActive ? 'text-[#4ade80]' : 'text-[#cbd5e1]'
                 }`}
               >
-                {session.votingOpen ? 'Open' : 'Closed'}
+                {isPaused ? 'Paused' : session.votingOpen ? 'Open' : 'Closed'}
               </strong>
             </span>
             <span aria-hidden="true" className="text-[#475569]">·</span>
@@ -145,32 +194,31 @@ export function HostDashboard({
           <span className="mr-1 inline-flex items-center gap-1.5 text-xs text-[#94a3b8]">
             <span
               className={`h-2 w-2 rounded-full ${
-                realtimeConnected ? 'bg-[#22c55e]' : 'bg-[#f59e0b]'
+                connectionStatus === 'connected' ? 'bg-[#22c55e]' : 'bg-[#f59e0b]'
               }`}
               aria-hidden="true"
             />
-            {realtimeConnected ? 'Live' : 'Reconnecting'}
+            {connectionStatus === 'connected' ? 'WebSocket live' : 'Reconnecting'}
           </span>
           <button
             type="button"
             onClick={handleCopyJoinLink}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#334155] bg-[#17233b] px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-[#223252]"
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#e85d04] px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#d94e00]"
           >
             {copiedLink ? (
-              <Check className="h-3.5 w-3.5 text-[#4ade80]" aria-hidden="true" />
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            {copiedLink ? 'Link copied' : 'Copy join link'}
+            {copiedLink ? 'Invite link copied' : 'Copy join link'}
           </button>
           <button
             type="button"
-            onClick={onRefresh}
-            disabled={isBusy}
-            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#334155] bg-[#111a2e] px-3.5 py-2 text-xs font-medium text-[#e2e8f0] whitespace-nowrap transition-colors hover:bg-[#17233b] disabled:opacity-45"
+            onClick={onSync}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#334155] bg-[#111a2e] px-3.5 py-2 text-xs font-medium text-[#e2e8f0] whitespace-nowrap transition-colors hover:bg-[#17233b]"
           >
             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            Refresh
+            Sync
           </button>
         </div>
       </div>
@@ -190,8 +238,13 @@ export function HostDashboard({
         <dl className="grid grid-cols-2 divide-x divide-y divide-[#24324d] overflow-hidden rounded-xl border border-[#24324d] bg-[#111a2e] lg:grid-cols-4 lg:divide-y-0">
           <div className="px-5 py-4 sm:px-6 sm:py-5">
             <dt className="text-xs font-medium text-[#94a3b8]">Joined participants</dt>
-            <dd className="mt-1.5 font-mono text-3xl font-semibold tabular-nums text-white">
-              {stats.totalParticipants}
+            <dd className="mt-1.5 flex items-baseline gap-2">
+              <span className="font-mono text-3xl font-semibold tabular-nums text-white">
+                {stats.totalParticipants}
+              </span>
+              <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                {stats.connectedParticipants} online
+              </span>
             </dd>
           </div>
           <div className="px-5 py-4 sm:px-6 sm:py-5">
@@ -222,9 +275,9 @@ export function HostDashboard({
         </dl>
       </section>
 
-      {/* Main Two-Column Control + Live Question Grid */}
+      {/* Main Two-Column Question & Controls */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Left: Active Round & Aggregate Visualization */}
+        {/* Left: Live Question & Aggregate Visualization */}
         <section className="space-y-6 rounded-xl border border-[#24324d] bg-[#111a2e] p-6 lg:col-span-7">
           <RoundProgress
             currentRound={session.currentRound}
@@ -232,11 +285,13 @@ export function HostDashboard({
             statusLabel={
               isWaiting
                 ? 'Game not started'
-                : isEnded
-                  ? 'Session ended'
-                  : session.votingOpen
-                    ? 'Voting open'
-                    : 'Voting closed'
+                : isPaused
+                  ? 'Paused by host'
+                  : isEnded
+                    ? 'Session ended'
+                    : session.votingOpen
+                      ? 'Voting open'
+                      : 'Voting closed'
             }
             tone="dark"
           />
@@ -279,36 +334,58 @@ export function HostDashboard({
           )}
         </section>
 
-        {/* Right: All 10 Persistent Host Controls */}
+        {/* Right: Host Controls (validated on server via host control token) */}
         <section className="space-y-6 rounded-xl border border-[#24324d] bg-[#111a2e] p-6 lg:col-span-5">
           <div>
-            <h2 className="font-display text-lg font-bold text-white">Round Controls</h2>
+            <h2 className="font-display text-lg font-bold text-white">Host Controls</h2>
             <p className="mt-0.5 text-xs text-[#94a3b8]">
-              Every action syncs live to all connected participant screens.
+              Updates broadcast immediately over WebSockets. Rooms auto-expire after 2h idle.
             </p>
           </div>
 
-          {/* Group 1: Game Lifecycle */}
+          {/* Group 1: Start / Pause / Resume / Next Question */}
           <div className="space-y-2.5">
             <h3 className="text-xs font-semibold text-[#94a3b8]">Session flow</h3>
             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => onAction('start_game')}
-                disabled={disabledAll || isActive}
-                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#e85d04] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#d94e00] disabled:bg-[#1e293b] disabled:text-[#64748b]"
-              >
-                <Play className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'start_game' ? 'Starting…' : 'Start Game'}
-              </button>
+              {isWaiting || isEnded ? (
+                <button
+                  type="button"
+                  onClick={() => onAction('start_game')}
+                  disabled={offline}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#e85d04] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#d94e00] disabled:opacity-45"
+                >
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                  Start Game
+                </button>
+              ) : isPaused ? (
+                <button
+                  type="button"
+                  onClick={() => onAction('resume_game')}
+                  disabled={offline}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#16a34a] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#15803d] disabled:opacity-45"
+                >
+                  <Play className="h-4 w-4" aria-hidden="true" />
+                  Resume Game
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onAction('pause_game')}
+                  disabled={offline}
+                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#b45309] bg-[#451a03]/60 px-4 py-2.5 text-sm font-semibold text-[#fde68a] whitespace-nowrap transition-colors hover:bg-[#78350f]/60 disabled:opacity-45"
+                >
+                  <Pause className="h-4 w-4" aria-hidden="true" />
+                  Pause Game
+                </button>
+              )}
 
               <button
                 type="button"
                 onClick={() => onAction('next_round')}
-                disabled={disabledAll || !isActive || isFinalRound}
+                disabled={offline || !isInPlay || isFinalRound}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
-                {busyAction === 'next_round' ? 'Advancing…' : 'Next Round'}
+                Next Question
                 <ChevronRight className="h-4 w-4" aria-hidden="true" />
               </button>
             </div>
@@ -321,7 +398,7 @@ export function HostDashboard({
               <button
                 type="button"
                 onClick={() => onAction('open_voting')}
-                disabled={disabledAll || !isActive || session.votingOpen}
+                disabled={offline || !isInPlay || (isActive && session.votingOpen)}
                 className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold whitespace-nowrap transition-colors ${
                   session.votingOpen && isActive
                     ? 'border border-[#166534] bg-[#14532d]/50 text-[#86efac]'
@@ -329,17 +406,17 @@ export function HostDashboard({
                 }`}
               >
                 <Unlock className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'open_voting' ? 'Opening…' : 'Open Voting'}
+                Open Voting
               </button>
 
               <button
                 type="button"
                 onClick={() => onAction('close_voting')}
-                disabled={disabledAll || !isActive || !session.votingOpen}
+                disabled={offline || !isInPlay || !session.votingOpen}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <Lock className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'close_voting' ? 'Closing…' : 'Close Voting'}
+                Close Voting
               </button>
             </div>
           </div>
@@ -353,7 +430,7 @@ export function HostDashboard({
               <button
                 type="button"
                 onClick={() => onAction('reveal_results')}
-                disabled={disabledAll || isWaiting || session.resultsVisible}
+                disabled={offline || isWaiting || session.resultsVisible}
                 className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold whitespace-nowrap transition-colors ${
                   session.resultsVisible && !isWaiting
                     ? 'border border-[#1d4ed8] bg-[#1e3a8a]/50 text-[#93c5fd]'
@@ -361,17 +438,17 @@ export function HostDashboard({
                 }`}
               >
                 <Eye className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'reveal_results' ? 'Revealing…' : 'Reveal Results'}
+                Reveal Results
               </button>
 
               <button
                 type="button"
                 onClick={() => onAction('hide_results')}
-                disabled={disabledAll || !session.resultsVisible}
+                disabled={offline || !session.resultsVisible}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <EyeOff className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'hide_results' ? 'Hiding…' : 'Hide Results'}
+                Hide Results
               </button>
             </div>
           </div>
@@ -385,33 +462,33 @@ export function HostDashboard({
               <button
                 type="button"
                 onClick={() => onAction('reveal_names')}
-                disabled={disabledAll || session.namesVisible}
+                disabled={offline || session.namesVisible}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <Users className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'reveal_names' ? 'Revealing…' : 'Reveal Names'}
+                Reveal Names
               </button>
 
               <button
                 type="button"
                 onClick={() => onAction('hide_names')}
-                disabled={disabledAll || !session.namesVisible}
+                disabled={offline || !session.namesVisible}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-semibold text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <EyeOff className="h-4 w-4" aria-hidden="true" />
-                {busyAction === 'hide_names' ? 'Hiding…' : 'Hide Names'}
+                Hide Names
               </button>
             </div>
           </div>
 
-          {/* Group 5: End & Reset */}
+          {/* Group 5: Wrap Up & Data Cleanup */}
           <div className="space-y-2.5 border-t border-[#24324d] pt-5">
-            <h3 className="text-xs font-semibold text-[#94a3b8]">Wrap up</h3>
+            <h3 className="text-xs font-semibold text-[#94a3b8]">Wrap up &amp; cleanup</h3>
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
                 onClick={() => setConfirmKind('end_game')}
-                disabled={disabledAll || isEnded}
+                disabled={offline || isEnded}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-medium text-[#e2e8f0] whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <Flag className="h-4 w-4" aria-hidden="true" />
@@ -421,13 +498,23 @@ export function HostDashboard({
               <button
                 type="button"
                 onClick={() => setConfirmKind('reset_game')}
-                disabled={disabledAll}
-                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#7f1d1d] bg-[#450a0a]/60 px-4 py-2.5 text-sm font-medium text-[#fca5a5] whitespace-nowrap transition-colors hover:bg-[#7f1d1d]/60 disabled:opacity-40"
+                disabled={offline}
+                className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-[#334155] bg-[#17233b] px-4 py-2.5 text-sm font-medium text-[#e2e8f0] whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
                 Reset Game
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setConfirmKind('delete_room')}
+              disabled={offline}
+              className="inline-flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg border border-[#7f1d1d] bg-[#450a0a]/50 px-4 py-2 text-xs font-medium text-[#fca5a5] whitespace-nowrap transition-colors hover:bg-[#7f1d1d]/60 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Delete Room &amp; Wipe Temporary Data
+            </button>
           </div>
         </section>
       </div>
@@ -456,22 +543,22 @@ export function HostDashboard({
             <tbody className="divide-y divide-[#1e293b]">
               {questions.map((q) => {
                 const agg = roundResults.find((r) => r.questionId === q.id);
-                const isCurrent = q.roundNumber === session.currentRound && isActive;
+                const isCurrent = q.roundNumber === session.currentRound && isInPlay;
                 const total = agg?.totalVotes ?? 0;
                 const remaining = Math.max(0, stats.totalParticipants - total);
                 return (
                   <tr
                     key={q.id}
                     className={
-                      isCurrent
-                        ? 'bg-[#17233b]'
-                        : 'transition-colors hover:bg-[#141f36]'
+                      isCurrent ? 'bg-[#17233b]' : 'transition-colors hover:bg-[#141f36]'
                     }
                   >
                     <td className="px-6 py-3.5 font-mono text-xs font-semibold tabular-nums text-[#cbd5e1]">
                       0{q.roundNumber}
                       {isCurrent && (
-                        <span className="ml-2 font-sans font-medium text-[#fb923c]">Current</span>
+                        <span className="ml-2 font-sans font-medium text-[#fb923c]">
+                          {isPaused ? 'Paused' : 'Current'}
+                        </span>
                       )}
                     </td>
                     <td className="px-4 py-3.5 font-medium text-white">{q.title}</td>
@@ -501,15 +588,15 @@ export function HostDashboard({
           <div>
             <h2 className="font-display text-lg font-bold text-white">Participant Roster</h2>
             <p className="text-xs text-[#94a3b8]">
-              Host-only access. Names remain hidden by default and individual A/B selections are
-              never exposed.
+              Host-only access. Names remain hidden by default and individual A/B votes are never
+              exposed.
             </p>
           </div>
           {session.namesVisible ? (
             <button
               type="button"
               onClick={() => onAction('hide_names')}
-              disabled={disabledAll}
+              disabled={offline}
               className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[#334155] bg-[#17233b] px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
             >
               <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -519,7 +606,7 @@ export function HostDashboard({
             <button
               type="button"
               onClick={() => onAction('reveal_names')}
-              disabled={disabledAll}
+              disabled={offline}
               className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-[#334155] bg-[#17233b] px-3.5 py-2 text-xs font-medium text-white whitespace-nowrap transition-colors hover:bg-[#223252] disabled:opacity-40"
             >
               <Eye className="h-3.5 w-3.5" aria-hidden="true" />
@@ -535,8 +622,8 @@ export function HostDashboard({
             </div>
             <p className="mt-3 text-sm font-medium text-white">Participant names are hidden</p>
             <p className="mx-auto mt-1 max-w-md text-xs text-[#94a3b8]">
-              Names are withheld from API responses until you click Reveal Names. Participants can
-              never retrieve this list even when revealed.
+              Names are omitted from WebSocket payloads until you click Reveal Names. Participants
+              can never access this list.
             </p>
           </div>
         ) : (
@@ -581,15 +668,16 @@ export function HostDashboard({
             {filteredParticipants.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-[#94a3b8]">
                 {revealedParticipants.length === 0
-                  ? 'No authenticated participants have joined yet.'
+                  ? 'No participants have joined yet.'
                   : 'No participants match your current filter.'}
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[460px] border-collapse text-left text-sm">
+                <table className="w-full min-w-[520px] border-collapse text-left text-sm">
                   <thead>
                     <tr className="border-b border-[#24324d] text-xs font-medium text-[#94a3b8]">
                       <th className="px-6 py-3">Participant</th>
+                      <th className="px-4 py-3">Connection</th>
                       <th className="px-4 py-3">Round {session.currentRound}</th>
                       <th className="px-6 py-3 text-right">Rounds voted</th>
                     </tr>
@@ -598,6 +686,9 @@ export function HostDashboard({
                     {filteredParticipants.map((p) => (
                       <tr key={p.id} className="transition-colors hover:bg-[#141f36]">
                         <td className="px-6 py-3 font-medium text-white">{p.displayName}</td>
+                        <td className="px-4 py-3 text-xs text-[#94a3b8]">
+                          {p.online ? 'Online' : 'Offline'}
+                        </td>
                         <td className="px-4 py-3 text-xs">
                           {p.hasVotedCurrentRound ? (
                             <span className="inline-flex items-center gap-1 font-medium text-[#4ade80]">
@@ -621,13 +712,12 @@ export function HostDashboard({
         )}
       </section>
 
-      {/* In-App Confirmation Modals */}
+      {/* Confirmation Modals */}
       <ConfirmModal
         open={confirmKind === 'end_game'}
         title="End the game?"
-        description="This closes voting, reveals all aggregate round splits, and moves every participant to the closing summary screen."
+        description="This closes voting, reveals all aggregate splits, moves everyone to the closing summary screen, and schedules automatic room deletion after 30 minutes."
         confirmLabel="End Game"
-        busy={busyAction === 'end_game'}
         onConfirm={handleConfirmed}
         onCancel={() => setConfirmKind(null)}
       />
@@ -635,10 +725,8 @@ export function HostDashboard({
       <ConfirmModal
         open={confirmKind === 'reset_game'}
         title="Reset game and clear all votes?"
-        description="This clears all submitted votes for this session, hides results and participant names, and returns everyone to the Round 1 waiting lobby."
+        description="This clears all submitted votes, hides results and participant names, and returns everyone to the Round 1 waiting lobby."
         confirmLabel="Reset Game"
-        destructive
-        busy={busyAction === 'reset_game'}
         onConfirm={handleConfirmed}
         onCancel={() => {
           setConfirmKind(null);
@@ -655,6 +743,16 @@ export function HostDashboard({
           <span>Also remove currently joined participant names</span>
         </label>
       </ConfirmModal>
+
+      <ConfirmModal
+        open={confirmKind === 'delete_room'}
+        title="Delete room and wipe all data?"
+        description={`This immediately disconnects all participants in room ${session.roomCode} and permanently deletes all temporary names and votes from SQLite storage.`}
+        confirmLabel="Delete Room"
+        destructive
+        onConfirm={handleConfirmed}
+        onCancel={() => setConfirmKind(null)}
+      />
     </main>
   );
 }

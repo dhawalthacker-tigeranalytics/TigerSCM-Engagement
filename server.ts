@@ -1,10 +1,25 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { z } from 'zod';
+import { WebSocketServer, type WebSocket as WsSocket } from 'ws';
+import {
+  createRoomBodySchema,
+  disambiguateDisplayName,
+  generateRoomCode,
+  joinRoomBodySchema,
+  MAX_PARTICIPANTS_PER_ROOM,
+  MAX_WS_MESSAGE_BYTES,
+  ROOM_ENDED_TTL_MS,
+  ROOM_IDLE_TTL_MS,
+  roomCodeParamSchema,
+  WS_CLOSE,
+  wsClientMessageSchema,
+  type WsServerMessage,
+} from './shared/protocol.ts';
 import {
   calculatePercentages,
   GAME_TITLE,
@@ -12,259 +27,174 @@ import {
 } from './shared/questions.ts';
 import type {
   GameSession,
+  GameStatus,
   HostActionType,
   HostDashboardState,
-  HostSetupStatus,
   MyVote,
   ParticipantGameState,
   Question,
   RevealedParticipant,
+  RoomMeta,
   RoundAggregate,
   UserProfile,
+  UserRole,
   VoteOption,
 } from './shared/types.ts';
+
+/**
+ * Local Node/Express + WebSocket mirror of `worker/index.ts` + `worker/gameRoom.ts`
+ * used for local development preview (`npm run dev` on port 3000).
+ *
+ * Production hosting uses Cloudflare Pages Free (`dist/`) + Cloudflare Workers Free
+ * with SQLite-backed Durable Objects (`worker/index.ts`, `wrangler.jsonc`).
+ */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT ?? 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const SESSION_COOKIE_NAME = 'wyr_session';
-const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours (more than enough for a 10-min team connect)
+const SESSION_COOKIE_MAX_AGE = 60 * 60 * 3;
+const MAX_LOCAL_ROOMS = 200;
 
-// -----------------------------------------------------------------------------
-// In-Memory Server-Authoritative Game State (Zero Database Required)
-// -----------------------------------------------------------------------------
-
-interface StoredSessionAuth {
-  token: string;
-  userId: string;
-  createdAt: number;
+interface StoredParticipant {
+  id: string;
+  displayName: string;
+  tokenHash: string;
+  role: UserRole;
+  joinedAt: string;
 }
 
 interface StoredVote {
   id: string;
-  sessionId: string;
   questionId: string;
-  userId: string;
+  participantId: string;
   selectedOption: VoteOption;
   createdAt: string;
 }
 
-interface PasscodeHash {
-  salt: string;
-  hashHex: string;
-}
-
-interface SseClient {
-  id: string;
-  userId: string;
-  role: 'host' | 'participant';
+interface LocalSocketMeta {
+  ws: WsSocket;
+  authed: boolean;
+  userId: string | null;
+  role: UserRole | null;
   view: 'play' | 'host';
-  res: Response;
 }
 
-const GAME_SESSION_ID = 'office-edition-live';
-
-const gameSession: GameSession = {
-  id: GAME_SESSION_ID,
-  title: GAME_TITLE,
-  status: 'waiting',
-  currentRound: 1,
-  votingOpen: false,
-  resultsVisible: false,
-  namesVisible: false,
-  totalRounds: OFFICE_EDITION_QUESTIONS.length,
-  createdAt: new Date().toISOString(),
-  updatedAt: new Date().toISOString(),
-};
-
-const questions: Question[] = OFFICE_EDITION_QUESTIONS.map((q) => ({
-  id: `round-${q.roundNumber}`,
-  sessionId: GAME_SESSION_ID,
-  roundNumber: q.roundNumber,
-  title: q.title,
-  questionText: q.questionText,
-  optionA: q.optionA,
-  optionB: q.optionB,
-}));
-
-const profiles = new Map<string, UserProfile>();
-const authSessions = new Map<string, StoredSessionAuth>();
-/** Keyed by `${questionId}:${userId}` to guarantee 1 immutable vote per round per person */
-const votes = new Map<string, StoredVote>();
-const sseClients = new Map<string, SseClient>();
-
-// Claimed host passcode hash (used when process.env.HOST_PASSCODE is unset)
-let claimedHostPasscode: PasscodeHash | null = null;
-
-// Simple in-memory rate limit for host passcode attempts (keyed by client IP)
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function hashPasscode(passcode: string, salt = crypto.randomBytes(16).toString('hex')): PasscodeHash {
-  const derived = crypto.scryptSync(passcode, salt, 64);
-  return { salt, hashHex: derived.toString('hex') };
+interface LocalRoom {
+  roomCode: string;
+  title: string;
+  hostTokenHash: string;
+  hostUserId: string;
+  status: GameStatus;
+  currentRound: number;
+  votingOpen: boolean;
+  resultsVisible: boolean;
+  namesVisible: boolean;
+  expiresAt: number;
+  createdAt: string;
+  updatedAt: string;
+  participants: Map<string, StoredParticipant>;
+  tokenIndex: Map<string, string>; // tokenHash -> userId
+  votes: Map<string, StoredVote>; // `${questionId}:${participantId}` -> vote
+  sockets: Set<LocalSocketMeta>;
 }
 
-function verifyPasscodeHash(passcode: string, stored: PasscodeHash): boolean {
-  const candidate = crypto.scryptSync(passcode, stored.salt, 64);
-  const expected = Buffer.from(stored.hashHex, 'hex');
-  if (candidate.length !== expected.length) return false;
-  return crypto.timingSafeEqual(candidate, expected);
+const rooms = new Map<string, LocalRoom>();
+
+function generateSecureToken(): string {
+  return crypto.randomBytes(32).toString('base64url');
 }
 
-function getEnvHostPasscode(): string | null {
-  const raw = (process.env.HOST_PASSCODE ?? '').trim();
-  return raw.length > 0 ? raw : null;
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-function isHostPasscodeConfigured(): boolean {
-  return getEnvHostPasscode() !== null || claimedHostPasscode !== null;
+function safeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
 }
 
-function verifyHostPasscode(candidate: string): boolean {
-  const envCode = getEnvHostPasscode();
-  if (envCode !== null) {
-    // Compare scrypt digests with fixed random boot salt for constant-time comparison
-    const envHash = hashPasscode(envCode, ENV_COMPARE_SALT);
-    return verifyPasscodeHash(candidate, envHash);
-  }
-  if (!claimedHostPasscode) {
-    return false;
-  }
-  return verifyPasscodeHash(candidate, claimedHostPasscode);
+function buildQuestions(roomCode: string): Question[] {
+  return OFFICE_EDITION_QUESTIONS.map((q) => ({
+    id: `round-${q.roundNumber}`,
+    sessionId: roomCode,
+    roundNumber: q.roundNumber,
+    title: q.title,
+    questionText: q.questionText,
+    optionA: q.optionA,
+    optionB: q.optionB,
+  }));
 }
 
-const ENV_COMPARE_SALT = crypto.randomBytes(16).toString('hex');
-
-function checkHostRateLimit(ip: string): boolean {
-  const now = Date.now();
-  const entry = loginAttempts.get(ip);
-  if (!entry || now > entry.resetAt) {
-    loginAttempts.set(ip, { count: 1, resetAt: now + 5 * 60_000 });
-    return true;
-  }
-  if (entry.count >= 12) {
-    return false;
-  }
-  entry.count += 1;
-  return true;
-}
-
-function clearHostRateLimit(ip: string): void {
-  loginAttempts.delete(ip);
-}
-
-function sanitizeName(raw: string): string {
-  // Strip ASCII control characters and collapse consecutive whitespace
-  return raw
-    .replace(/[\u0000-\u001F\u007F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!cookieHeader) return result;
-  for (const part of cookieHeader.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = part.slice(idx + 1).trim();
-    if (key) {
-      result[key] = decodeURIComponent(val);
+function getConnectedIds(room: LocalRoom): Set<string> {
+  const ids = new Set<string>();
+  for (const s of room.sockets) {
+    if (s.authed && s.userId && s.ws.readyState === 1) {
+      ids.add(s.userId);
     }
   }
-  return result;
+  return ids;
 }
 
-function isHttpsRequest(req: Request): boolean {
-  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
-  return req.secure || proto === 'https';
-}
-
-function setSessionCookie(req: Request, res: Response, token: string): void {
-  const secure = isHttpsRequest(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${SESSION_TTL_SECONDS}`,
-  ];
-  if (secure) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+function sendWs(ws: WsSocket, msg: WsServerMessage): void {
+  if (ws.readyState !== 1) return;
+  try {
+    ws.send(JSON.stringify(msg));
+  } catch {
+    // cleaned up on close
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function clearSessionCookie(req: Request, res: Response): void {
-  const secure = isHttpsRequest(req);
-  const parts = [
-    `${SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-  ];
-  if (secure) {
-    parts.push('Secure', 'SameSite=None', 'Partitioned');
-  } else {
-    parts.push('SameSite=Lax');
+function touchExpiry(room: LocalRoom): void {
+  const ttl = room.status === 'ended' ? ROOM_ENDED_TTL_MS : ROOM_IDLE_TTL_MS;
+  room.expiresAt = Date.now() + ttl;
+}
+
+function purgeRoom(roomCode: string, reason: string): void {
+  const room = rooms.get(roomCode);
+  if (!room) return;
+  for (const s of room.sockets) {
+    sendWs(s.ws, { type: 'room_closed', reason });
+    try {
+      s.ws.close(WS_CLOSE.ROOM_CLOSED, 'Room closed');
+    } catch {
+      // ignore
+    }
   }
-  res.setHeader('Set-Cookie', parts.join('; '));
+  room.sockets.clear();
+  room.votes.clear();
+  room.participants.clear();
+  room.tokenIndex.clear();
+  rooms.delete(roomCode);
 }
 
-function resolveSessionToken(req: Request): string | null {
-  const authHeader = req.headers.authorization;
-  if (authHeader) {
-    const match = /^Bearer\s+([^\s]+)$/i.exec(authHeader.trim());
-    if (match) return match[1];
-  }
-  const cookies = parseCookies(req.headers.cookie);
-  return cookies[SESSION_COOKIE_NAME] ?? null;
-}
-
-function getAuthenticatedUser(req: Request): { profile: UserProfile; token: string } | null {
-  const token = resolveSessionToken(req);
-  if (!token) return null;
-  const session = authSessions.get(token);
-  if (!session) return null;
-  if (Date.now() - session.createdAt > SESSION_TTL_SECONDS * 1000) {
-    authSessions.delete(token);
+function getActiveRoom(roomCode: string): LocalRoom | null {
+  const room = rooms.get(roomCode);
+  if (!room) return null;
+  if (Date.now() >= room.expiresAt) {
+    purgeRoom(roomCode, 'This room expired due to inactivity and temporary data has been deleted.');
     return null;
   }
-  const profile = profiles.get(session.userId);
-  if (!profile) {
-    authSessions.delete(token);
-    return null;
-  }
-  return { profile, token };
+  return room;
 }
 
-function createAuthToken(userId: string): string {
-  const token = crypto.randomBytes(32).toString('base64url');
-  authSessions.set(token, { token, userId, createdAt: Date.now() });
-  return token;
-}
-
-function buildRoundAggregates(): RoundAggregate[] {
+function buildAggregates(room: LocalRoom, questions: Question[]): RoundAggregate[] {
   const counts = new Map<string, { a: number; b: number }>();
-  for (const q of questions) {
-    counts.set(q.id, { a: 0, b: 0 });
-  }
-  for (const v of votes.values()) {
+  for (const q of questions) counts.set(q.id, { a: 0, b: 0 });
+  for (const v of room.votes.values()) {
     const entry = counts.get(v.questionId);
     if (!entry) continue;
     if (v.selectedOption === 'A') entry.a += 1;
     else entry.b += 1;
   }
   return questions.map((q) => {
-    const entry = counts.get(q.id) ?? { a: 0, b: 0 };
-    const { totalVotes, optionAPercent, optionBPercent } = calculatePercentages(entry.a, entry.b);
+    const c = counts.get(q.id) ?? { a: 0, b: 0 };
+    const { totalVotes, optionAPercent, optionBPercent } = calculatePercentages(c.a, c.b);
     return {
       questionId: q.id,
       roundNumber: q.roundNumber,
-      optionACount: entry.a,
-      optionBCount: entry.b,
+      optionACount: c.a,
+      optionBCount: c.b,
       totalVotes,
       optionAPercent,
       optionBPercent,
@@ -272,37 +202,59 @@ function buildRoundAggregates(): RoundAggregate[] {
   });
 }
 
-function buildParticipantState(profile: UserProfile): ParticipantGameState {
-  const { namesVisible: _omitted, ...publicSession } = gameSession;
-  const currentQuestion =
-    gameSession.status === 'waiting'
-      ? null
-      : questions.find((q) => q.roundNumber === gameSession.currentRound) ?? null;
+function toGameSession(room: LocalRoom, connectedCount: number): GameSession {
+  return {
+    id: room.roomCode,
+    roomCode: room.roomCode,
+    title: room.title,
+    status: room.status,
+    currentRound: room.currentRound,
+    votingOpen: room.votingOpen,
+    resultsVisible: room.resultsVisible,
+    namesVisible: room.namesVisible,
+    totalRounds: OFFICE_EDITION_QUESTIONS.length,
+    participantCount: room.participants.size,
+    connectedCount,
+    expiresAt: new Date(room.expiresAt).toISOString(),
+    createdAt: room.createdAt,
+    updatedAt: room.updatedAt,
+  };
+}
 
-  const myVoteRecord = currentQuestion
-    ? votes.get(`${currentQuestion.id}:${profile.id}`) ?? null
+function buildParticipantState(room: LocalRoom, participant: StoredParticipant): ParticipantGameState {
+  const questions = buildQuestions(room.roomCode);
+  const connectedCount = getConnectedIds(room).size;
+  const { namesVisible: _hidden, ...publicSession } = toGameSession(room, connectedCount);
+
+  const currentQuestion =
+    room.status === 'waiting'
+      ? null
+      : questions.find((q) => q.roundNumber === room.currentRound) ?? null;
+
+  const curVote = currentQuestion
+    ? room.votes.get(`${currentQuestion.id}:${participant.id}`) ?? null
     : null;
 
-  const myCurrentVote: MyVote | null = myVoteRecord
+  const myCurrentVote: MyVote | null = curVote
     ? {
-        id: myVoteRecord.id,
-        questionId: myVoteRecord.questionId,
-        selectedOption: myVoteRecord.selectedOption,
-        createdAt: myVoteRecord.createdAt,
+        id: curVote.id,
+        questionId: curVote.questionId,
+        selectedOption: curVote.selectedOption,
+        createdAt: curVote.createdAt,
       }
     : null;
 
   let currentResults: RoundAggregate | null = null;
   let finalSummary: ParticipantGameState['finalSummary'] = null;
 
-  if (gameSession.status === 'ended') {
-    const aggregates = buildRoundAggregates();
+  if (room.status === 'ended') {
+    const aggregates = buildAggregates(room, questions);
     if (currentQuestion) {
       currentResults = aggregates.find((a) => a.questionId === currentQuestion.id) ?? null;
     }
     let myVotesCount = 0;
-    const roundsSummary = questions.map((q) => {
-      const mine = votes.get(`${q.id}:${profile.id}`)?.selectedOption ?? null;
+    const rounds = questions.map((q) => {
+      const mine = room.votes.get(`${q.id}:${participant.id}`)?.selectedOption ?? null;
       if (mine) myVotesCount += 1;
       return {
         question: q,
@@ -311,23 +263,23 @@ function buildParticipantState(profile: UserProfile): ParticipantGameState {
       };
     });
     finalSummary = {
-      totalParticipants: profiles.size,
-      totalVotesSubmitted: votes.size,
+      totalParticipants: room.participants.size,
+      totalVotesSubmitted: room.votes.size,
       myVotesCount,
-      rounds: roundsSummary,
+      rounds,
     };
-  } else if (gameSession.resultsVisible && currentQuestion) {
-    const aggregates = buildRoundAggregates();
+  } else if (room.resultsVisible && currentQuestion) {
+    const aggregates = buildAggregates(room, questions);
     currentResults = aggregates.find((a) => a.questionId === currentQuestion.id) ?? null;
   }
 
   return {
     profile: {
-      id: profile.id,
-      displayName: profile.displayName,
-      role: profile.role,
+      id: participant.id,
+      displayName: participant.displayName,
+      role: participant.role,
     },
-    session: { ...publicSession },
+    session: publicSession,
     currentQuestion,
     myCurrentVote,
     currentResults,
@@ -335,57 +287,56 @@ function buildParticipantState(profile: UserProfile): ParticipantGameState {
   };
 }
 
-function buildHostDashboard(): HostDashboardState {
-  const currentQuestion =
-    questions.find((q) => q.roundNumber === gameSession.currentRound) ?? null;
-  const roundResults = buildRoundAggregates();
+function buildHostDashboard(room: LocalRoom): HostDashboardState {
+  const questions = buildQuestions(room.roomCode);
+  const currentQuestion = questions.find((q) => q.roundNumber === room.currentRound) ?? null;
+  const roundResults = buildAggregates(room, questions);
   const currentResults = currentQuestion
     ? roundResults.find((r) => r.questionId === currentQuestion.id) ?? null
     : null;
 
-  const currentRoundVoters = new Set<string>();
-  const roundsVotedByUser = new Map<string, number>();
-
-  for (const v of votes.values()) {
-    roundsVotedByUser.set(v.userId, (roundsVotedByUser.get(v.userId) ?? 0) + 1);
-    if (currentQuestion && v.questionId === currentQuestion.id) {
-      currentRoundVoters.add(v.userId);
-    }
-  }
-
-  const totalParticipants = profiles.size;
-  const votedCurrentRound = currentRoundVoters.size;
+  const connectedIds = getConnectedIds(room);
+  const totalParticipants = room.participants.size;
+  const votedCurrentRound = currentResults?.totalVotes ?? 0;
   const remainingCurrentRound = Math.max(0, totalParticipants - votedCurrentRound);
   const participationPercent =
     totalParticipants > 0
       ? Math.min(100, Math.round((votedCurrentRound / totalParticipants) * 100))
       : 0;
 
-  // PRIVACY GATE: omit participant names completely when namesVisible is false.
-  // Never attach individual A/B vote selections to participant records.
   let revealedParticipants: RevealedParticipant[] | null = null;
-  if (gameSession.namesVisible) {
-    revealedParticipants = Array.from(profiles.values())
+  if (room.namesVisible) {
+    const roundsVotedByUser = new Map<string, number>();
+    const votedCurrentSet = new Set<string>();
+    for (const v of room.votes.values()) {
+      roundsVotedByUser.set(v.participantId, (roundsVotedByUser.get(v.participantId) ?? 0) + 1);
+      if (currentQuestion && v.questionId === currentQuestion.id) {
+        votedCurrentSet.add(v.participantId);
+      }
+    }
+    revealedParticipants = Array.from(room.participants.values())
       .map((p) => ({
         id: p.id,
         displayName: p.displayName,
         joinedAt: p.joinedAt,
-        hasVotedCurrentRound: currentRoundVoters.has(p.id),
+        online: connectedIds.has(p.id),
+        hasVotedCurrentRound: votedCurrentSet.has(p.id),
         totalRoundsVoted: roundsVotedByUser.get(p.id) ?? 0,
       }))
       .sort((a, b) => a.displayName.localeCompare(b.displayName));
   }
 
   return {
-    session: { ...gameSession },
+    session: toGameSession(room, connectedIds.size),
     questions,
     currentQuestion,
     stats: {
       totalParticipants,
+      connectedParticipants: connectedIds.size,
       votedCurrentRound,
       remainingCurrentRound,
       participationPercent,
-      totalVotesAllRounds: votes.size,
+      totalVotesAllRounds: room.votes.size,
     },
     roundResults,
     currentResults,
@@ -393,123 +344,133 @@ function buildHostDashboard(): HostDashboardState {
   };
 }
 
-function buildPublicStatus(): HostSetupStatus {
-  return {
-    hostClaimed: isHostPasscodeConfigured(),
-    envPasscodeSet: getEnvHostPasscode() !== null,
-    participantCount: profiles.size,
-    gameStatus: gameSession.status,
-  };
-}
-
-function sendSseEvent(res: Response, eventName: string, data: unknown): void {
-  try {
-    res.write(`event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`);
-  } catch {
-    // Broken pipe cleaned up on 'close'
-  }
-}
-
-function broadcastHosts(): void {
-  const snapshot = buildHostDashboard();
-  for (const client of sseClients.values()) {
-    if (client.role === 'host' && client.view === 'host') {
-      sendSseEvent(client.res, 'host', snapshot);
+function broadcastHosts(room: LocalRoom): void {
+  let cached: HostDashboardState | null = null;
+  for (const s of room.sockets) {
+    if (s.authed && s.role === 'host' && s.view === 'host') {
+      if (!cached) cached = buildHostDashboard(room);
+      sendWs(s.ws, { type: 'host', data: cached });
     }
   }
 }
 
-function broadcastAllGameState(): void {
-  const hostSnapshot = buildHostDashboard();
-  for (const client of sseClients.values()) {
-    if (client.role === 'host' && client.view === 'host') {
-      sendSseEvent(client.res, 'host', hostSnapshot);
+function broadcastCounts(room: LocalRoom): void {
+  const participantCount = room.participants.size;
+  const connectedCount = getConnectedIds(room).size;
+  let hostSnap: HostDashboardState | null = null;
+  for (const s of room.sockets) {
+    if (!s.authed) continue;
+    if (s.role === 'host' && s.view === 'host') {
+      if (!hostSnap) hostSnap = buildHostDashboard(room);
+      sendWs(s.ws, { type: 'host', data: hostSnap });
+    } else {
+      sendWs(s.ws, { type: 'count', participantCount, connectedCount });
+    }
+  }
+}
+
+function broadcastFullState(room: LocalRoom): void {
+  let hostSnap: HostDashboardState | null = null;
+  for (const s of room.sockets) {
+    if (!s.authed || !s.userId) continue;
+    if (s.role === 'host' && s.view === 'host') {
+      if (!hostSnap) hostSnap = buildHostDashboard(room);
+      sendWs(s.ws, { type: 'host', data: hostSnap });
       continue;
     }
-    const profile = profiles.get(client.userId);
-    if (!profile) {
-      sendSseEvent(client.res, 'signed_out', { reason: 'Session was reset by the host.' });
+    const p = room.participants.get(s.userId);
+    if (!p) {
+      sendWs(s.ws, {
+        type: 'room_closed',
+        reason: 'The host cleared the room roster. Rejoin with the room code to play again.',
+      });
+      try {
+        s.ws.close(WS_CLOSE.REMOVED_BY_RESET, 'Cleared by reset');
+      } catch {
+        // ignore
+      }
       continue;
     }
-    sendSseEvent(client.res, 'state', buildParticipantState(profile));
+    sendWs(s.ws, { type: 'state', data: buildParticipantState(room, p) });
   }
 }
 
-// Keep SSE connections alive behind proxies
+function isHttps(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+  return req.secure || proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, roomCode: string, token: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(`${roomCode}.${token}`)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${SESSION_COOKIE_MAX_AGE}`,
+  ];
+  if (isHttps(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'HttpOnly', 'Max-Age=0'];
+  if (isHttps(req)) {
+    parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function parseSessionCookie(cookieHeader: string | undefined): {
+  roomCode: string | null;
+  token: string | null;
+} {
+  if (!cookieHeader) return { roomCode: null, token: null };
+  for (const part of cookieHeader.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() !== SESSION_COOKIE_NAME) continue;
+    const raw = decodeURIComponent(part.slice(eq + 1).trim());
+    const dot = raw.indexOf('.');
+    if (dot === -1) return { roomCode: null, token: null };
+    return { roomCode: raw.slice(0, dot), token: raw.slice(dot + 1) };
+  }
+  return { roomCode: null, token: null };
+}
+
+// Periodic expiry sweep (mirrors Durable Object alarm() behavior locally)
 setInterval(() => {
-  for (const client of sseClients.values()) {
-    try {
-      client.res.write(': keepalive\n\n');
-    } catch {
-      sseClients.delete(client.id);
+  const now = Date.now();
+  for (const [code, room] of rooms.entries()) {
+    if (now >= room.expiresAt) {
+      purgeRoom(
+        code,
+        room.status === 'ended'
+          ? 'This completed game session has expired and temporary data has been deleted.'
+          : 'This room expired due to inactivity and temporary data has been deleted.'
+      );
     }
   }
-}, 20_000).unref();
+}, 60_000).unref();
 
 // -----------------------------------------------------------------------------
-// Validation Schemas
-// -----------------------------------------------------------------------------
-
-const joinSchema = z.object({
-  displayName: z
-    .string()
-    .transform(sanitizeName)
-    .refine((v) => v.length >= 2, 'Please enter your name (at least 2 characters).')
-    .refine((v) => v.length <= 50, 'Name must be 50 characters or fewer.'),
-});
-
-const hostClaimOrLoginSchema = z.object({
-  displayName: z
-    .string()
-    .optional()
-    .transform((v) => (v ? sanitizeName(v) : ''))
-    .refine((v) => v.length <= 50, 'Name must be 50 characters or fewer.'),
-  passcode: z
-    .string()
-    .trim()
-    .min(4, 'Passcode must be at least 4 characters.')
-    .max(64, 'Passcode must be 64 characters or fewer.'),
-});
-
-const voteSchema = z.object({
-  sessionId: z.string().min(1),
-  questionId: z.string().min(1),
-  selectedOption: z.enum(['A', 'B']),
-});
-
-const hostActionSchema = z.object({
-  action: z.enum([
-    'start_game',
-    'open_voting',
-    'close_voting',
-    'reveal_results',
-    'hide_results',
-    'reveal_names',
-    'hide_names',
-    'next_round',
-    'end_game',
-    'reset_game',
-  ]),
-  clearParticipants: z.boolean().optional(),
-});
-
-// -----------------------------------------------------------------------------
-// Express Application
+// Express HTTP API (exact mirror of worker/index.ts)
 // -----------------------------------------------------------------------------
 
 const app = express();
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
-app.use(express.json({ limit: '16kb' }));
+app.use(express.json({ limit: '8kb' }));
 
-// Security headers for API responses (no wildcard CORS)
 app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-  res.setHeader('Pragma', 'no-cache');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
 
-  // Same-origin CSRF check for mutating requests
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     const origin = req.headers.origin;
     if (origin) {
@@ -519,11 +480,11 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
           .split(',')[0]
           .trim();
         if (expectedHost && originHost !== expectedHost) {
-          res.status(403).json({ error: 'Cross-origin request rejected.', code: 'ORIGIN_MISMATCH' });
+          res.status(403).json({ error: 'Cross-origin request rejected.', code: 'ORIGIN_NOT_ALLOWED' });
           return;
         }
       } catch {
-        res.status(403).json({ error: 'Invalid request origin.', code: 'ORIGIN_MISMATCH' });
+        res.status(403).json({ error: 'Invalid request origin.', code: 'ORIGIN_NOT_ALLOWED' });
         return;
       }
     }
@@ -531,506 +492,242 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// Public session readiness (counts only — never names or votes)
-app.get('/api/status', (_req: Request, res: Response) => {
-  res.json(buildPublicStatus());
-});
-
-// Resume existing browser session (cookie or Bearer token)
-app.get('/api/me', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.json({ authenticated: false, status: buildPublicStatus() });
-    return;
-  }
+app.get('/api/health', (_req, res) => {
   res.json({
-    authenticated: true,
-    profile: auth.profile,
-    token: auth.token,
-    status: buildPublicStatus(),
+    ok: true,
+    runtime: 'local-preview-node',
+    storage: 'in-memory-mirror',
+    realtime: 'websocket',
   });
 });
 
-// Participant instant join — just enter your name and start playing
-app.post('/api/join', (req: Request, res: Response) => {
-  const parsed = joinSchema.safeParse(req.body);
-  if (!parsed.success) {
-    const msg = parsed.error.issues[0]?.message ?? 'Please enter a valid name.';
-    res.status(400).json({ error: msg, code: 'VALIDATION_ERROR' });
-    return;
-  }
-
-  const { displayName } = parsed.data;
-
-  // If this browser already has a participant session, simply update their display name
-  const existing = getAuthenticatedUser(req);
-  if (existing) {
-    existing.profile.displayName = displayName;
-    broadcastHosts();
-    res.json({
-      profile: existing.profile,
-      token: existing.token,
-      state: buildParticipantState(existing.profile),
+app.post('/api/rooms', (req, res) => {
+  if (rooms.size >= MAX_LOCAL_ROOMS) {
+    res.status(429).json({
+      error: 'Maximum active rooms reached temporarily. Please try again shortly.',
+      code: 'QUOTA_EXCEEDED',
     });
     return;
   }
 
-  if (profiles.size >= 500) {
+  const parsed = createRoomBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message ?? 'Invalid host name.',
+      code: 'VALIDATION_ERROR',
+    });
+    return;
+  }
+
+  let roomCode = '';
+  for (let i = 0; i < 6; i++) {
+    const candidate = generateRoomCode((arr) => crypto.randomFillSync(arr));
+    if (!getActiveRoom(candidate)) {
+      roomCode = candidate;
+      break;
+    }
+  }
+  if (!roomCode) {
+    res.status(503).json({ error: 'Could not allocate room code. Retry.', code: 'ROOM_CODE_UNAVAILABLE' });
+    return;
+  }
+
+  const now = new Date().toISOString();
+  const hostToken = generateSecureToken();
+  const hostTokenHash = sha256Hex(hostToken);
+  const hostUserId = crypto.randomUUID();
+  const hostName = parsed.data.displayName || 'Host';
+
+  const hostParticipant: StoredParticipant = {
+    id: hostUserId,
+    displayName: hostName,
+    tokenHash: hostTokenHash,
+    role: 'host',
+    joinedAt: now,
+  };
+
+  const room: LocalRoom = {
+    roomCode,
+    title: GAME_TITLE,
+    hostTokenHash,
+    hostUserId,
+    status: 'waiting',
+    currentRound: 1,
+    votingOpen: false,
+    resultsVisible: false,
+    namesVisible: false,
+    expiresAt: Date.now() + ROOM_IDLE_TTL_MS,
+    createdAt: now,
+    updatedAt: now,
+    participants: new Map([[hostUserId, hostParticipant]]),
+    tokenIndex: new Map([[hostTokenHash, hostUserId]]),
+    votes: new Map(),
+    sockets: new Set(),
+  };
+
+  rooms.set(roomCode, room);
+  setSessionCookie(req, res, roomCode, hostToken);
+
+  const profile: UserProfile = {
+    id: hostUserId,
+    displayName: hostName,
+    role: 'host',
+    roomCode,
+    joinedAt: now,
+  };
+
+  res.status(201).json({
+    roomCode,
+    token: hostToken,
+    profile,
+    dashboard: buildHostDashboard(room),
+  });
+});
+
+app.get('/api/session', (req, res) => {
+  const { roomCode, token } = parseSessionCookie(req.headers.cookie);
+  if (!roomCode || !token) {
+    res.json({ authenticated: false });
+    return;
+  }
+  const codeParsed = roomCodeParamSchema.safeParse(roomCode);
+  if (!codeParsed.success) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false });
+    return;
+  }
+  const room = getActiveRoom(codeParsed.data);
+  if (!room) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false });
+    return;
+  }
+  const hash = sha256Hex(token);
+  const userId = room.tokenIndex.get(hash);
+  const participant = userId ? room.participants.get(userId) : undefined;
+  if (!participant || !safeEqualHex(participant.tokenHash, hash)) {
+    clearSessionCookie(req, res);
+    res.json({ authenticated: false });
+    return;
+  }
+
+  const profile: UserProfile = {
+    id: participant.id,
+    displayName: participant.displayName,
+    role: participant.role,
+    roomCode: room.roomCode,
+    joinedAt: participant.joinedAt,
+  };
+
+  res.json({
+    authenticated: true,
+    profile,
+    token,
+    state: buildParticipantState(room, participant),
+    ...(participant.role === 'host' ? { dashboard: buildHostDashboard(room) } : {}),
+  });
+});
+
+app.post('/api/leave', (req, res) => {
+  clearSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/rooms/:code/meta', (req, res) => {
+  const codeParsed = roomCodeParamSchema.safeParse(req.params.code);
+  if (!codeParsed.success) {
+    res.status(400).json({ error: 'Enter a valid 6-character room code.', code: 'INVALID_ROOM_CODE' });
+    return;
+  }
+  const room = getActiveRoom(codeParsed.data);
+  const meta: RoomMeta = room
+    ? {
+        exists: true,
+        roomCode: room.roomCode,
+        status: room.status,
+        participantCount: room.participants.size,
+        connectedCount: getConnectedIds(room).size,
+        expiresAt: new Date(room.expiresAt).toISOString(),
+      }
+    : { exists: false, roomCode: codeParsed.data };
+  res.json(meta);
+});
+
+app.post('/api/rooms/:code/join', (req, res) => {
+  const codeParsed = roomCodeParamSchema.safeParse(req.params.code);
+  if (!codeParsed.success) {
+    res.status(400).json({ error: 'Enter a valid 6-character room code.', code: 'INVALID_ROOM_CODE' });
+    return;
+  }
+  const room = getActiveRoom(codeParsed.data);
+  if (!room) {
+    res.status(404).json({
+      error: 'Room not found or has expired. Double-check the 6-character code.',
+      code: 'ROOM_NOT_FOUND',
+    });
+    return;
+  }
+
+  if (room.participants.size >= MAX_PARTICIPANTS_PER_ROOM) {
     res.status(429).json({
-      error: 'This live room has reached capacity. Ask the host to reset the session.',
+      error: `This room has reached the ${MAX_PARTICIPANTS_PER_ROOM}-participant limit.`,
       code: 'ROOM_FULL',
     });
     return;
   }
 
+  const parsed = joinRoomBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message ?? 'Please enter a valid display name.',
+      code: 'VALIDATION_ERROR',
+    });
+    return;
+  }
+
+  const existingNames = Array.from(room.participants.values()).map((p) => p.displayName);
+  const { displayName, nameAdjusted } = disambiguateDisplayName(parsed.data.displayName, existingNames);
+
+  const userId = crypto.randomUUID();
+  const token = generateSecureToken();
+  const tokenHash = sha256Hex(token);
+  const now = new Date().toISOString();
+
+  const participant: StoredParticipant = {
+    id: userId,
+    displayName,
+    tokenHash,
+    role: 'participant',
+    joinedAt: now,
+  };
+
+  room.participants.set(userId, participant);
+  room.tokenIndex.set(tokenHash, userId);
+  touchExpiry(room);
+  setSessionCookie(req, res, room.roomCode, token);
+  broadcastCounts(room);
+
   const profile: UserProfile = {
-    id: crypto.randomUUID(),
+    id: userId,
     displayName,
     role: 'participant',
-    joinedAt: new Date().toISOString(),
+    roomCode: room.roomCode,
+    joinedAt: now,
+    nameAdjusted,
   };
 
-  profiles.set(profile.id, profile);
-  const token = createAuthToken(profile.id);
-  setSessionCookie(req, res, token);
-  broadcastHosts();
-
   res.status(201).json({
-    profile,
+    roomCode: room.roomCode,
     token,
-    state: buildParticipantState(profile),
-  });
-});
-
-// First-run host claim (sets an in-memory scrypt-hashed passcode when none is configured)
-app.post('/api/host/claim', (req: Request, res: Response) => {
-  if (isHostPasscodeConfigured()) {
-    res.status(409).json({
-      error: 'A host passcode is already set for this session. Sign in with the passcode instead.',
-      code: 'HOST_ALREADY_CLAIMED',
-    });
-    return;
-  }
-
-  const parsed = hostClaimOrLoginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    const msg = parsed.error.issues[0]?.message ?? 'Please enter a passcode (4+ characters).';
-    res.status(400).json({ error: msg, code: 'VALIDATION_ERROR' });
-    return;
-  }
-
-  claimedHostPasscode = hashPasscode(parsed.data.passcode);
-  const hostName = parsed.data.displayName || 'Host';
-
-  const existing = getAuthenticatedUser(req);
-  let profile: UserProfile;
-  let token: string;
-
-  if (existing) {
-    existing.profile.role = 'host';
-    if (parsed.data.displayName) {
-      existing.profile.displayName = parsed.data.displayName;
-    }
-    profile = existing.profile;
-    token = existing.token;
-  } else {
-    profile = {
-      id: crypto.randomUUID(),
-      displayName: hostName,
-      role: 'host',
-      joinedAt: new Date().toISOString(),
-    };
-    profiles.set(profile.id, profile);
-    token = createAuthToken(profile.id);
-    setSessionCookie(req, res, token);
-  }
-
-  broadcastHosts();
-
-  res.status(201).json({
     profile,
-    token,
-    dashboard: buildHostDashboard(),
+    state: buildParticipantState(room, participant),
   });
 });
 
-// Host sign-in with existing passcode
-app.post('/api/host/login', (req: Request, res: Response) => {
-  const ip = req.ip ?? 'unknown';
-  if (!checkHostRateLimit(ip)) {
-    res.status(429).json({
-      error: 'Too many passcode attempts. Please wait a few minutes and try again.',
-      code: 'RATE_LIMITED',
-    });
-    return;
-  }
-
-  if (!isHostPasscodeConfigured()) {
-    res.status(409).json({
-      error: 'No host passcode has been set yet. Create one to claim host controls.',
-      code: 'HOST_NOT_CLAIMED',
-    });
-    return;
-  }
-
-  const parsed = hostClaimOrLoginSchema.safeParse(req.body);
-  if (!parsed.success) {
-    const msg = parsed.error.issues[0]?.message ?? 'Please enter the host passcode.';
-    res.status(400).json({ error: msg, code: 'VALIDATION_ERROR' });
-    return;
-  }
-
-  if (!verifyHostPasscode(parsed.data.passcode)) {
-    res.status(401).json({
-      error: 'Incorrect host passcode. Please try again.',
-      code: 'INVALID_PASSCODE',
-    });
-    return;
-  }
-
-  clearHostRateLimit(ip);
-  const hostName = parsed.data.displayName || 'Host';
-
-  const existing = getAuthenticatedUser(req);
-  let profile: UserProfile;
-  let token: string;
-
-  if (existing) {
-    existing.profile.role = 'host';
-    if (parsed.data.displayName) {
-      existing.profile.displayName = parsed.data.displayName;
-    }
-    profile = existing.profile;
-    token = existing.token;
-  } else {
-    profile = {
-      id: crypto.randomUUID(),
-      displayName: hostName,
-      role: 'host',
-      joinedAt: new Date().toISOString(),
-    };
-    profiles.set(profile.id, profile);
-    token = createAuthToken(profile.id);
-    setSessionCookie(req, res, token);
-  }
-
-  broadcastHosts();
-
-  res.json({
-    profile,
-    token,
-    dashboard: buildHostDashboard(),
-  });
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Endpoint not found.', code: 'NOT_FOUND' });
 });
 
-// Leave session / sign out (keeps already-cast votes intact so aggregate totals don't jump)
-app.post('/api/logout', (req: Request, res: Response) => {
-  const token = resolveSessionToken(req);
-  if (token) {
-    authSessions.delete(token);
-  }
-  clearSessionCookie(req, res);
-  res.json({ ok: true });
-});
-
-// Participant sanitized game state
-app.get('/api/game/state', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Please enter your name to join the game.', code: 'UNAUTHORIZED' });
-    return;
-  }
-  res.json(buildParticipantState(auth.profile));
-});
-
-// Submit one immutable vote for the active open round
-app.post('/api/votes', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Please enter your name to join the game.', code: 'UNAUTHORIZED' });
-    return;
-  }
-
-  const parsed = voteSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Please choose Option A or Option B.', code: 'VALIDATION_ERROR' });
-    return;
-  }
-
-  const { sessionId, questionId, selectedOption } = parsed.data;
-
-  if (sessionId !== gameSession.id) {
-    res.status(404).json({ error: 'Game session not found.', code: 'SESSION_NOT_FOUND' });
-    return;
-  }
-
-  if (gameSession.status !== 'active') {
-    res.status(409).json({
-      error:
-        gameSession.status === 'waiting'
-          ? 'The host hasn’t started the game yet.'
-          : 'This game has ended. Voting is closed.',
-      code: 'GAME_NOT_ACTIVE',
-    });
-    return;
-  }
-
-  if (!gameSession.votingOpen) {
-    res.status(409).json({
-      error: 'Voting is currently closed for this round.',
-      code: 'VOTING_CLOSED',
-    });
-    return;
-  }
-
-  const question = questions.find((q) => q.id === questionId);
-  if (!question) {
-    res.status(404).json({ error: 'Question not found.', code: 'QUESTION_NOT_FOUND' });
-    return;
-  }
-
-  if (question.roundNumber !== gameSession.currentRound) {
-    res.status(409).json({
-      error: 'This round is no longer active. Syncing to the current round.',
-      code: 'WRONG_ROUND',
-    });
-    return;
-  }
-
-  const voteKey = `${question.id}:${auth.profile.id}`;
-  if (votes.has(voteKey)) {
-    res.status(409).json({
-      error: 'Your vote for this round is already locked in and cannot be changed.',
-      code: 'ALREADY_VOTED',
-    });
-    return;
-  }
-
-  const record: StoredVote = {
-    id: crypto.randomUUID(),
-    sessionId: gameSession.id,
-    questionId: question.id,
-    userId: auth.profile.id,
-    selectedOption,
-    createdAt: new Date().toISOString(),
-  };
-
-  votes.set(voteKey, record);
-  broadcastHosts();
-
-  // If results are already visible while voting is open, refresh participants' aggregates too
-  if (gameSession.resultsVisible) {
-    broadcastAllGameState();
-  }
-
-  res.status(201).json({
-    vote: {
-      id: record.id,
-      questionId: record.questionId,
-      selectedOption: record.selectedOption,
-      createdAt: record.createdAt,
-    },
-  });
-});
-
-// Host-only live dashboard payload
-app.get('/api/host/dashboard', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
-    return;
-  }
-  if (auth.profile.role !== 'host') {
-    res.status(403).json({ error: 'Host privileges required.', code: 'HOST_ONLY' });
-    return;
-  }
-  res.json(buildHostDashboard());
-});
-
-// Host-only game control actions (all 10 controls)
-app.post('/api/host/action', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
-    return;
-  }
-  if (auth.profile.role !== 'host') {
-    res.status(403).json({ error: 'Host privileges required.', code: 'HOST_ONLY' });
-    return;
-  }
-
-  const parsed = hostActionSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: 'Unsupported host action.', code: 'VALIDATION_ERROR' });
-    return;
-  }
-
-  const { action, clearParticipants } = parsed.data;
-  const maxRound = questions.length;
-  let notifyParticipants = true;
-
-  switch (action as HostActionType) {
-    case 'start_game':
-      gameSession.status = 'active';
-      gameSession.currentRound = 1;
-      gameSession.votingOpen = false;
-      gameSession.resultsVisible = false;
-      break;
-
-    case 'open_voting':
-      if (gameSession.status !== 'active') {
-        res.status(409).json({
-          error: 'Start the game before opening voting.',
-          code: 'GAME_NOT_ACTIVE',
-        });
-        return;
-      }
-      gameSession.votingOpen = true;
-      break;
-
-    case 'close_voting':
-      if (gameSession.status !== 'active') {
-        res.status(409).json({
-          error: 'Voting can only be closed during an active game.',
-          code: 'GAME_NOT_ACTIVE',
-        });
-        return;
-      }
-      gameSession.votingOpen = false;
-      break;
-
-    case 'reveal_results':
-      if (gameSession.status === 'waiting') {
-        res.status(409).json({
-          error: 'Start the game before revealing results.',
-          code: 'GAME_NOT_ACTIVE',
-        });
-        return;
-      }
-      gameSession.resultsVisible = true;
-      break;
-
-    case 'hide_results':
-      gameSession.resultsVisible = false;
-      break;
-
-    case 'reveal_names':
-      gameSession.namesVisible = true;
-      notifyParticipants = false;
-      break;
-
-    case 'hide_names':
-      gameSession.namesVisible = false;
-      notifyParticipants = false;
-      break;
-
-    case 'next_round':
-      if (gameSession.status !== 'active') {
-        res.status(409).json({
-          error: 'Start the game before advancing rounds.',
-          code: 'GAME_NOT_ACTIVE',
-        });
-        return;
-      }
-      if (gameSession.currentRound >= maxRound) {
-        res.status(409).json({
-          error: `Already on the final round (${maxRound} of ${maxRound}). Use End Game to wrap up.`,
-          code: 'ALREADY_FINAL_ROUND',
-        });
-        return;
-      }
-      gameSession.currentRound += 1;
-      gameSession.votingOpen = false;
-      gameSession.resultsVisible = false;
-      break;
-
-    case 'end_game':
-      gameSession.status = 'ended';
-      gameSession.votingOpen = false;
-      gameSession.resultsVisible = true;
-      break;
-
-    case 'reset_game':
-      votes.clear();
-      gameSession.status = 'waiting';
-      gameSession.currentRound = 1;
-      gameSession.votingOpen = false;
-      gameSession.resultsVisible = false;
-      gameSession.namesVisible = false;
-      if (clearParticipants) {
-        for (const [id, user] of profiles.entries()) {
-          if (user.role !== 'host') {
-            profiles.delete(id);
-          }
-        }
-        for (const [tok, sess] of authSessions.entries()) {
-          if (!profiles.has(sess.userId)) {
-            authSessions.delete(tok);
-          }
-        }
-      }
-      break;
-  }
-
-  gameSession.updatedAt = new Date().toISOString();
-
-  if (notifyParticipants) {
-    broadcastAllGameState();
-  } else {
-    broadcastHosts();
-  }
-
-  res.json(buildHostDashboard());
-});
-
-// Server-Sent Events live stream (works with HttpOnly cookie or Authorization: Bearer header)
-app.get('/api/stream', (req: Request, res: Response) => {
-  const auth = getAuthenticatedUser(req);
-  if (!auth) {
-    res.status(401).json({ error: 'Authentication required.', code: 'UNAUTHORIZED' });
-    return;
-  }
-
-  const requestedView = req.query.view === 'host' ? 'host' : 'play';
-  if (requestedView === 'host' && auth.profile.role !== 'host') {
-    res.status(403).json({ error: 'Host privileges required.', code: 'HOST_ONLY' });
-    return;
-  }
-
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  const clientId = crypto.randomUUID();
-  const client: SseClient = {
-    id: clientId,
-    userId: auth.profile.id,
-    role: auth.profile.role,
-    view: requestedView,
-    res,
-  };
-  sseClients.set(clientId, client);
-
-  // Send immediate snapshot so the client is instantly synced
-  if (requestedView === 'host') {
-    sendSseEvent(res, 'host', buildHostDashboard());
-  } else {
-    sendSseEvent(res, 'state', buildParticipantState(auth.profile));
-  }
-
-  req.on('close', () => {
-    sseClients.delete(clientId);
-  });
-});
-
-// Unknown API routes return clean JSON 404
-app.use('/api', (_req: Request, res: Response) => {
-  res.status(404).json({ error: 'API endpoint not found.', code: 'NOT_FOUND' });
-});
-
-// Handle malformed JSON payloads gracefully
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err && typeof err === 'object' && 'type' in err && (err as { type?: string }).type === 'entity.parse.failed') {
     res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON' });
@@ -1038,6 +735,129 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   }
   next(err);
 });
+
+// -----------------------------------------------------------------------------
+// WebSocket Upgrade Server (exact mirror of GameRoom Hibernation WS protocol)
+// -----------------------------------------------------------------------------
+
+function handleLocalHostAction(
+  meta: LocalSocketMeta,
+  room: LocalRoom,
+  action: HostActionType,
+  clearParticipants: boolean
+): void {
+  if (action === 'delete_room') {
+    purgeRoom(room.roomCode, 'The host ended this session and deleted all temporary room data.');
+    return;
+  }
+
+  const maxRound = OFFICE_EDITION_QUESTIONS.length;
+  let notifyParticipants = true;
+
+  switch (action) {
+    case 'start_game':
+      room.status = 'active';
+      room.currentRound = 1;
+      room.votingOpen = true;
+      room.resultsVisible = false;
+      break;
+    case 'pause_game':
+      if (room.status !== 'active') {
+        sendWs(meta.ws, { type: 'error', code: 'INVALID_STATE', error: 'Only an active game can be paused.' });
+        return;
+      }
+      room.status = 'paused';
+      break;
+    case 'resume_game':
+      if (room.status !== 'paused') {
+        sendWs(meta.ws, { type: 'error', code: 'INVALID_STATE', error: 'The game is not currently paused.' });
+        return;
+      }
+      room.status = 'active';
+      break;
+    case 'open_voting':
+      if (room.status !== 'active' && room.status !== 'paused') {
+        sendWs(meta.ws, { type: 'error', code: 'GAME_NOT_ACTIVE', error: 'Start the game before opening voting.' });
+        return;
+      }
+      room.status = 'active';
+      room.votingOpen = true;
+      break;
+    case 'close_voting':
+      if (room.status !== 'active' && room.status !== 'paused') {
+        sendWs(meta.ws, { type: 'error', code: 'GAME_NOT_ACTIVE', error: 'Voting can only be closed during an active game.' });
+        return;
+      }
+      room.votingOpen = false;
+      break;
+    case 'reveal_results':
+      if (room.status === 'waiting') {
+        sendWs(meta.ws, { type: 'error', code: 'GAME_NOT_ACTIVE', error: 'Start the game before revealing results.' });
+        return;
+      }
+      room.resultsVisible = true;
+      break;
+    case 'hide_results':
+      room.resultsVisible = false;
+      break;
+    case 'reveal_names':
+      room.namesVisible = true;
+      notifyParticipants = false;
+      break;
+    case 'hide_names':
+      room.namesVisible = false;
+      notifyParticipants = false;
+      break;
+    case 'next_round':
+      if (room.status !== 'active' && room.status !== 'paused') {
+        sendWs(meta.ws, { type: 'error', code: 'GAME_NOT_ACTIVE', error: 'Start the game before moving to the next question.' });
+        return;
+      }
+      if (room.currentRound >= maxRound) {
+        sendWs(meta.ws, {
+          type: 'error',
+          code: 'ALREADY_FINAL_ROUND',
+          error: `Already on question ${maxRound} of ${maxRound}. Use End Game to finish.`,
+        });
+        return;
+      }
+      room.status = 'active';
+      room.currentRound += 1;
+      room.votingOpen = true;
+      room.resultsVisible = false;
+      break;
+    case 'end_game':
+      room.status = 'ended';
+      room.votingOpen = false;
+      room.resultsVisible = true;
+      break;
+    case 'reset_game':
+      room.votes.clear();
+      if (clearParticipants) {
+        for (const [id, p] of room.participants.entries()) {
+          if (p.role !== 'host') {
+            room.participants.delete(id);
+            room.tokenIndex.delete(p.tokenHash);
+          }
+        }
+      }
+      room.status = 'waiting';
+      room.currentRound = 1;
+      room.votingOpen = false;
+      room.resultsVisible = false;
+      room.namesVisible = false;
+      break;
+  }
+
+  room.updatedAt = new Date().toISOString();
+  touchExpiry(room);
+
+  if (notifyParticipants) {
+    broadcastFullState(room);
+  } else {
+    broadcastHosts(room);
+  }
+}
 
 async function startServer(): Promise<void> {
   const distDir = path.resolve(__dirname, 'dist');
@@ -1052,13 +872,246 @@ async function startServer(): Promise<void> {
     app.use(vite.middlewares);
   } else {
     app.use(express.static(distDir, { index: false }));
-    app.get('/{*splat}', (_req: Request, res: Response) => {
+    app.get('/{*splat}', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Would You Rather server listening on http://0.0.0.0:${PORT}`);
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_MESSAGE_BYTES });
+
+  server.on('upgrade', (req, socket, head) => {
+    const urlPath = (req.url ?? '').split('?')[0];
+    const match = /^\/api\/rooms\/([^/]+)\/ws$/.exec(urlPath);
+    if (!match) {
+      socket.destroy();
+      return;
+    }
+
+    // Same-origin check on WebSocket upgrade
+    const origin = req.headers.origin;
+    if (origin) {
+      try {
+        const originHost = new URL(origin).host;
+        const expectedHost = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
+          .split(',')[0]
+          .trim();
+        if (expectedHost && originHost !== expectedHost) {
+          socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      } catch {
+        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+    }
+
+    const codeParsed = roomCodeParamSchema.safeParse(match[1]);
+    if (!codeParsed.success) {
+      socket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const room = getActiveRoom(codeParsed.data);
+    if (!room) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (room.sockets.size >= MAX_PARTICIPANTS_PER_ROOM * 2) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const meta: LocalSocketMeta = {
+        ws,
+        authed: false,
+        userId: null,
+        role: null,
+        view: 'play',
+      };
+      room.sockets.add(meta);
+
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) {
+          sendWs(ws, { type: 'error', code: 'INVALID_MESSAGE', error: 'Binary frames are not supported.' });
+          return;
+        }
+        const text = data.toString('utf8');
+        // Mirror Cloudflare Durable Object setWebSocketAutoResponse('ping', 'pong')
+        if (text === 'ping') {
+          if (ws.readyState === 1) ws.send('pong');
+          return;
+        }
+        if (Buffer.byteLength(text, 'utf8') > MAX_WS_MESSAGE_BYTES) {
+          sendWs(ws, { type: 'error', code: 'MESSAGE_TOO_LARGE', error: 'Message exceeds size limit.' });
+          return;
+        }
+
+        let raw: unknown;
+        try {
+          raw = JSON.parse(text);
+        } catch {
+          sendWs(ws, { type: 'error', code: 'INVALID_JSON', error: 'Malformed WebSocket payload.' });
+          return;
+        }
+
+        const parsed = wsClientMessageSchema.safeParse(raw);
+        if (!parsed.success) {
+          sendWs(ws, { type: 'error', code: 'VALIDATION_ERROR', error: 'Invalid message format.' });
+          return;
+        }
+
+        const activeRoom = getActiveRoom(room.roomCode);
+        if (!activeRoom) {
+          sendWs(ws, { type: 'room_closed', reason: 'This room has expired or was deleted.' });
+          ws.close(WS_CLOSE.ROOM_CLOSED, 'Expired');
+          return;
+        }
+
+        const msg = parsed.data;
+        if (msg.type === 'auth') {
+          const hash = sha256Hex(msg.token);
+          const uid = activeRoom.tokenIndex.get(hash);
+          const participant = uid ? activeRoom.participants.get(uid) : undefined;
+          if (!participant || !safeEqualHex(participant.tokenHash, hash)) {
+            sendWs(ws, { type: 'error', code: 'UNAUTHORIZED', error: 'Invalid or expired session token.' });
+            ws.close(WS_CLOSE.UNAUTHORIZED, 'Invalid token');
+            return;
+          }
+
+          const isHost =
+            participant.role === 'host' && safeEqualHex(activeRoom.hostTokenHash, hash);
+          meta.authed = true;
+          meta.userId = participant.id;
+          meta.role = isHost ? 'host' : 'participant';
+          meta.view = isHost && msg.view === 'host' ? 'host' : 'play';
+
+          if (meta.view === 'host') {
+            sendWs(ws, { type: 'host', data: buildHostDashboard(activeRoom) });
+          } else {
+            sendWs(ws, { type: 'state', data: buildParticipantState(activeRoom, participant) });
+          }
+          broadcastCounts(activeRoom);
+          return;
+        }
+
+        if (!meta.authed || !meta.userId) {
+          sendWs(ws, { type: 'error', code: 'UNAUTHORIZED', error: 'Authenticate first.' });
+          ws.close(WS_CLOSE.UNAUTHORIZED, 'Unauthenticated');
+          return;
+        }
+
+        const participant = activeRoom.participants.get(meta.userId);
+        if (!participant) {
+          sendWs(ws, { type: 'room_closed', reason: 'Cleared by host reset.' });
+          ws.close(WS_CLOSE.REMOVED_BY_RESET, 'Removed');
+          return;
+        }
+
+        if (msg.type === 'set_view') {
+          meta.view = msg.view === 'host' && meta.role === 'host' ? 'host' : 'play';
+          if (meta.view === 'host') {
+            sendWs(ws, { type: 'host', data: buildHostDashboard(activeRoom) });
+          } else {
+            sendWs(ws, { type: 'state', data: buildParticipantState(activeRoom, participant) });
+          }
+          return;
+        }
+
+        if (msg.type === 'sync') {
+          if (meta.role === 'host' && meta.view === 'host') {
+            sendWs(ws, { type: 'host', data: buildHostDashboard(activeRoom) });
+          } else {
+            sendWs(ws, { type: 'state', data: buildParticipantState(activeRoom, participant) });
+          }
+          return;
+        }
+
+        if (msg.type === 'vote') {
+          if (activeRoom.status === 'paused') {
+            sendWs(ws, { type: 'error', code: 'GAME_PAUSED', error: 'The game is paused by the host. Voting will resume shortly.' });
+            return;
+          }
+          if (activeRoom.status !== 'active') {
+            sendWs(ws, {
+              type: 'error',
+              code: 'GAME_NOT_ACTIVE',
+              error: activeRoom.status === 'waiting' ? 'The host has not started the game yet.' : 'This game has ended.',
+            });
+            return;
+          }
+          if (!activeRoom.votingOpen) {
+            sendWs(ws, { type: 'error', code: 'VOTING_CLOSED', error: 'Voting is currently closed for this round.' });
+            return;
+          }
+          if (msg.questionId !== `round-${activeRoom.currentRound}`) {
+            sendWs(ws, { type: 'error', code: 'WRONG_ROUND', error: 'This round is no longer active.' });
+            sendWs(ws, { type: 'state', data: buildParticipantState(activeRoom, participant) });
+            return;
+          }
+          const key = `${msg.questionId}:${participant.id}`;
+          if (activeRoom.votes.has(key)) {
+            sendWs(ws, { type: 'error', code: 'ALREADY_VOTED', error: 'Your vote for this round is already locked in and cannot be changed.' });
+            sendWs(ws, { type: 'state', data: buildParticipantState(activeRoom, participant) });
+            return;
+          }
+          const vote: StoredVote = {
+            id: crypto.randomUUID(),
+            questionId: msg.questionId,
+            participantId: participant.id,
+            selectedOption: msg.selectedOption,
+            createdAt: new Date().toISOString(),
+          };
+          activeRoom.votes.set(key, vote);
+          touchExpiry(activeRoom);
+          sendWs(ws, {
+            type: 'vote_ack',
+            vote: {
+              id: vote.id,
+              questionId: vote.questionId,
+              selectedOption: vote.selectedOption,
+              createdAt: vote.createdAt,
+            },
+          });
+          if (activeRoom.resultsVisible) {
+            broadcastFullState(activeRoom);
+          } else {
+            broadcastHosts(activeRoom);
+          }
+          return;
+        }
+
+        if (msg.type === 'host_action') {
+          if (meta.role !== 'host' || !safeEqualHex(activeRoom.hostTokenHash, participant.tokenHash)) {
+            sendWs(ws, { type: 'error', code: 'HOST_ONLY', error: 'Valid host authorization is required.' });
+            return;
+          }
+          handleLocalHostAction(meta, activeRoom, msg.action, Boolean(msg.clearParticipants));
+        }
+      });
+
+      ws.on('close', () => {
+        room.sockets.delete(meta);
+        if (meta.authed && rooms.has(room.roomCode)) {
+          broadcastCounts(room);
+        }
+      });
+
+      ws.on('error', () => {
+        room.sockets.delete(meta);
+      });
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Would You Rather dev preview listening on http://0.0.0.0:${PORT}`);
   });
 }
 

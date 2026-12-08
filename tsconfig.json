@@ -25,5 +25,5 @@
     "noEmit": true
   },
   "include": ["src/**/*.ts", "src/**/*.tsx", "shared/**/*.ts", "server.ts", "vite.config.ts"],
-  "exclude": ["dist"]
+  "exclude": ["dist", "worker"]
 }

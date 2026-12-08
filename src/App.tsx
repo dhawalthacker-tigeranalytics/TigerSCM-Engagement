@@ -1,355 +1,256 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
+import { normalizeRoomCode } from '../shared/protocol.ts';
 import type {
   HostActionType,
   HostDashboardState,
-  HostSetupStatus,
   ParticipantGameState,
   UserProfile,
   VoteOption,
-} from '../shared/types';
-import { AppHeader } from './components/AppHeader';
-import { HostAuthModal } from './components/HostAuthModal';
-import { HostDashboard } from './components/HostDashboard';
-import { JoinScreen } from './components/JoinScreen';
-import { ParticipantView } from './components/ParticipantView';
+} from '../shared/types.ts';
+import { AppHeader } from './components/AppHeader.tsx';
+import { HostDashboard } from './components/HostDashboard.tsx';
+import { JoinScreen, type JoinTab } from './components/JoinScreen.tsx';
+import { ParticipantView } from './components/ParticipantView.tsx';
 import {
-  ApiError,
-  claimHostSession,
-  fetchCurrentSession,
-  fetchHostDashboard,
-  fetchParticipantGameState,
-  fetchPublicStatus,
-  joinGameByName,
-  leaveSession,
-  loginHostSession,
+  createRoom,
+  getSessionToken,
+  joinRoom,
+  leaveRoomSession,
+  resumeSession,
+  RoomSocketClient,
   setSessionToken,
-  submitParticipantVote,
-  subscribeLiveStream,
-  triggerHostAction,
-} from './lib/api';
+} from './lib/api.ts';
 
-type ActiveRoute = 'play' | 'host';
+type ActiveView = 'play' | 'host';
 
-function parseInitialRoute(): ActiveRoute {
-  if (typeof window === 'undefined') return 'play';
-  return window.location.pathname.startsWith('/host') ? 'host' : 'play';
+function readRoomParamFromUrl(): string {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams(window.location.search);
+  return normalizeRoomCode(params.get('room') ?? '');
 }
 
 export default function App() {
   const [booting, setBooting] = useState(true);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [publicStatus, setPublicStatus] = useState<HostSetupStatus | null>(null);
-  const [route, setRoute] = useState<ActiveRoute>(parseInitialRoute);
+  const [token, setToken] = useState<string | null>(null);
+  const [view, setView] = useState<ActiveView>('play');
 
-  const [joining, setJoining] = useState(false);
-  const [joinError, setJoinError] = useState<string | null>(null);
-
-  const [hostModalOpen, setHostModalOpen] = useState(false);
-  const [hostAuthBusy, setHostAuthBusy] = useState(false);
-  const [hostAuthError, setHostAuthError] = useState<string | null>(null);
+  const [joinTab, setJoinTab] = useState<JoinTab>('join');
+  const [initialRoomCode, setInitialRoomCode] = useState<string>(readRoomParamFromUrl);
+  const [entryBusy, setEntryBusy] = useState(false);
+  const [entryError, setEntryError] = useState<string | null>(null);
+  const [entryNotice, setEntryNotice] = useState<string | null>(null);
 
   const [gameState, setGameState] = useState<ParticipantGameState | null>(null);
   const [hostData, setHostData] = useState<HostDashboardState | null>(null);
-  const [dataLoading, setDataLoading] = useState(false);
-  const [dataError, setDataError] = useState<string | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<
+    'connecting' | 'connected' | 'reconnecting'
+  >('connecting');
 
   const [submittingVote, setSubmittingVote] = useState(false);
   const [voteError, setVoteError] = useState<string | null>(null);
+  const [hostError, setHostError] = useState<string | null>(null);
 
-  const [busyHostAction, setBusyHostAction] = useState<HostActionType | null>(null);
-  const [hostActionError, setHostActionError] = useState<string | null>(null);
-  const [realtimeConnected, setRealtimeConnected] = useState(false);
+  const socketRef = useRef<RoomSocketClient | null>(null);
 
-  const navigate = useCallback((next: ActiveRoute) => {
-    setRoute(next);
-    const targetPath = next === 'host' ? '/host' : '/';
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
-    }
-  }, []);
-
-  // Keep browser Back/Forward aligned with active view
-  useEffect(() => {
-    const onPopState = () => {
-      const next = parseInitialRoute();
-      if (next === 'host' && profile?.role !== 'host') {
-        setRoute('play');
-        window.history.replaceState({}, '', '/');
-        setHostModalOpen(true);
-      } else {
-        setRoute(next);
-      }
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, [profile?.role]);
-
-  const handleForcedSignOut = useCallback((reason?: string) => {
+  const clearClientSession = useCallback((notice?: string) => {
+    socketRef.current?.close();
+    socketRef.current = null;
     setSessionToken(null);
+    setToken(null);
     setProfile(null);
     setGameState(null);
     setHostData(null);
-    setRealtimeConnected(false);
-    setRoute('play');
-    window.history.replaceState({}, '', '/');
-    if (reason) {
-      setJoinError(reason);
-    }
-    void fetchPublicStatus().then(setPublicStatus).catch(() => {});
+    setVoteError(null);
+    setHostError(null);
+    setSubmittingVote(false);
+    setView('play');
+    if (notice) setEntryNotice(notice);
   }, []);
 
-  const loadParticipantState = useCallback(async () => {
-    try {
-      const next = await fetchParticipantGameState();
-      setGameState(next);
-      setDataError(null);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        handleForcedSignOut();
-        return;
-      }
-      setDataError(err instanceof Error ? err.message : 'Unable to load the live round.');
-    }
-  }, [handleForcedSignOut]);
-
-  const loadHostState = useCallback(async () => {
-    try {
-      const next = await fetchHostDashboard();
-      setHostData(next);
-      setDataError(null);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        if (err.status === 401) {
-          handleForcedSignOut();
-          return;
-        }
-        if (err.code === 'HOST_ONLY') {
-          navigate('play');
-          return;
-        }
-      }
-      setDataError(err instanceof Error ? err.message : 'Unable to load the host dashboard.');
-    }
-  }, [handleForcedSignOut, navigate]);
-
-  // Auto-resume existing session on load/refresh (HttpOnly cookie)
+  // Attempt one-shot session resume via HttpOnly cookie on page load / refresh
   useEffect(() => {
     let active = true;
-    const init = async () => {
-      try {
-        const me = await fetchCurrentSession();
-        if (!active) return;
-        setPublicStatus(me.status);
+    const urlCode = readRoomParamFromUrl();
+    if (urlCode) {
+      setInitialRoomCode(urlCode);
+      setJoinTab('join');
+    }
 
-        if (me.authenticated && me.profile) {
-          setProfile(me.profile);
-          const initial = parseInitialRoute();
-          const finalRoute: ActiveRoute =
-            me.profile.role === 'host' && initial === 'host' ? 'host' : 'play';
-          setRoute(finalRoute);
-          if (initial === 'host' && me.profile.role !== 'host') {
-            window.history.replaceState({}, '', '/');
+    resumeSession()
+      .then((res) => {
+        if (!active) return;
+        if (res.authenticated && res.profile && res.token) {
+          // If the user explicitly opened a DIFFERENT room invite link, stay on Join screen for that room
+          if (urlCode && urlCode !== res.profile.roomCode) {
+            return;
           }
-          if (finalRoute === 'host') {
-            await loadHostState();
-          } else {
-            await loadParticipantState();
-          }
-        } else if (parseInitialRoute() === 'host') {
-          setHostModalOpen(true);
+          setProfile(res.profile);
+          setToken(res.token);
+          if (res.state) setGameState(res.state);
+          if (res.dashboard) setHostData(res.dashboard);
+          setView(res.profile.role === 'host' ? 'host' : 'play');
         }
-      } catch {
-        // Leave on Join screen
-      } finally {
+      })
+      .catch(() => {
+        // Stay on JoinScreen
+      })
+      .finally(() => {
         if (active) setBooting(false);
-      }
-    };
-    void init();
+      });
+
     return () => {
       active = false;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Load state when host toggles between Host Console and Game Stage
+  // Open single WebSocket per active room session (zero polling!)
   useEffect(() => {
-    if (!profile) return;
-    if (route === 'host' && profile.role === 'host') {
-      setDataLoading(!hostData);
-      void loadHostState().finally(() => setDataLoading(false));
-    } else if (route === 'play') {
-      setDataLoading(!gameState);
-      void loadParticipantState().finally(() => setDataLoading(false));
+    const activeToken = token ?? getSessionToken();
+    if (!profile || !activeToken) {
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, profile?.id, profile?.role]);
 
-  // Live SSE real-time subscription + mobile tab-wake sync
-  useEffect(() => {
-    if (!profile) return;
-    const isHostConsole = route === 'host' && profile.role === 'host';
-    const view: 'play' | 'host' = isHostConsole ? 'host' : 'play';
+    const initialView: ActiveView = profile.role === 'host' ? 'host' : 'play';
 
-    const unsubscribe = subscribeLiveStream({
-      view,
-      onParticipantState: (next) => {
+    const client = new RoomSocketClient(profile.roomCode, activeToken, initialView, {
+      onState: (next) => {
         setGameState(next);
-        setDataError(null);
+        setVoteError(null);
+        setSubmittingVote(false);
       },
-      onHostDashboard: (next) => {
+      onHost: (next) => {
         setHostData(next);
-        setDataError(null);
+        setHostError(null);
       },
-      onSignedOut: (reason) => {
-        handleForcedSignOut(reason);
+      onCount: (participantCount, connectedCount) => {
+        setGameState((prev) =>
+          prev
+            ? {
+                ...prev,
+                session: { ...prev.session, participantCount, connectedCount },
+              }
+            : prev
+        );
       },
-      onConnectionChange: (connected) => {
-        setRealtimeConnected(connected);
+      onVoteAck: (vote) => {
+        setSubmittingVote(false);
+        setVoteError(null);
+        setGameState((prev) => (prev ? { ...prev, myCurrentVote: vote } : prev));
+      },
+      onError: (_code, message) => {
+        setSubmittingVote(false);
+        if (profile.role === 'host') {
+          setHostError(message);
+        }
+        setVoteError(message);
+      },
+      onRoomClosed: (reason) => {
+        window.history.replaceState({}, '', '/');
+        clearClientSession(reason);
+      },
+      onConnectionChange: (status) => {
+        setConnectionStatus(status);
       },
     });
 
+    socketRef.current = client;
+
+    // On mobile tab resume, request a single fresh sync over the existing socket
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        if (isHostConsole) {
-          void loadHostState();
-        } else {
-          void loadParticipantState();
-        }
+        client.requestSync();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
-      setRealtimeConnected(false);
-      unsubscribe();
+      client.close();
+      if (socketRef.current === client) {
+        socketRef.current = null;
+      }
     };
-  }, [profile, route, handleForcedSignOut, loadHostState, loadParticipantState]);
+    // Re-open socket only when room/user/token changes (switching Host<->Stage reuses the same socket!)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profile?.id, profile?.roomCode, token, clearClientSession]);
 
-  const handleOpenHostModal = () => {
-    setHostAuthError(null);
-    setHostModalOpen(true);
-    void fetchPublicStatus().then(setPublicStatus).catch(() => {});
+  const handleSwitchView = (next: ActiveView) => {
+    if (next === 'host' && profile?.role !== 'host') return;
+    setView(next);
+    setVoteError(null);
+    setHostError(null);
+    socketRef.current?.setView(next);
   };
 
-  const handleJoin = async (displayName: string) => {
-    setJoining(true);
-    setJoinError(null);
+  const handleCreateRoom = async (displayName?: string) => {
+    setEntryBusy(true);
+    setEntryError(null);
+    setEntryNotice(null);
     try {
-      const { profile: joined, state } = await joinGameByName(displayName);
-      setProfile(joined);
-      setGameState(state);
-      navigate('play');
+      const res = await createRoom(displayName);
+      setProfile(res.profile);
+      setToken(res.token);
+      setHostData(res.dashboard);
+      setView('host');
+      window.history.replaceState({}, '', `/?room=${encodeURIComponent(res.roomCode)}`);
     } catch (err) {
-      setJoinError(err instanceof Error ? err.message : 'Could not join the game.');
+      setEntryError(err instanceof Error ? err.message : 'Could not create room.');
     } finally {
-      setJoining(false);
+      setEntryBusy(false);
     }
   };
 
-  const handleClaimHost = async (input: { displayName?: string; passcode: string }) => {
-    setHostAuthBusy(true);
-    setHostAuthError(null);
+  const handleJoinRoom = async (roomCode: string, displayName: string) => {
+    setEntryBusy(true);
+    setEntryError(null);
+    setEntryNotice(null);
     try {
-      const { profile: hostProfile, dashboard } = await claimHostSession(input);
-      setProfile(hostProfile);
-      setHostData(dashboard);
-      setPublicStatus((prev) => (prev ? { ...prev, hostClaimed: true } : prev));
-      setHostModalOpen(false);
-      navigate('host');
+      const res = await joinRoom(roomCode, displayName);
+      setProfile(res.profile);
+      setToken(res.token);
+      setGameState(res.state);
+      setView('play');
+      window.history.replaceState({}, '', `/?room=${encodeURIComponent(res.roomCode)}`);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'HOST_ALREADY_CLAIMED') {
-        setPublicStatus((prev) => (prev ? { ...prev, hostClaimed: true } : prev));
-      }
-      setHostAuthError(err instanceof Error ? err.message : 'Could not set host passcode.');
+      setEntryError(err instanceof Error ? err.message : 'Could not join room.');
     } finally {
-      setHostAuthBusy(false);
-    }
-  };
-
-  const handleLoginHost = async (input: { displayName?: string; passcode: string }) => {
-    setHostAuthBusy(true);
-    setHostAuthError(null);
-    try {
-      const { profile: hostProfile, dashboard } = await loginHostSession(input);
-      setProfile(hostProfile);
-      setHostData(dashboard);
-      setHostModalOpen(false);
-      navigate('host');
-    } catch (err) {
-      if (err instanceof ApiError && err.code === 'HOST_NOT_CLAIMED') {
-        setPublicStatus((prev) => (prev ? { ...prev, hostClaimed: false } : prev));
-      }
-      setHostAuthError(err instanceof Error ? err.message : 'Incorrect host passcode.');
-    } finally {
-      setHostAuthBusy(false);
+      setEntryBusy(false);
     }
   };
 
   const handleLeave = async () => {
-    await leaveSession().catch(() => {});
-    setProfile(null);
-    setGameState(null);
-    setHostData(null);
-    setVoteError(null);
-    setHostActionError(null);
-    setJoinError(null);
-    navigate('play');
-    void fetchPublicStatus().then(setPublicStatus).catch(() => {});
+    await leaveRoomSession().catch(() => {});
+    window.history.replaceState({}, '', '/');
+    setInitialRoomCode('');
+    clearClientSession();
   };
 
-  const handleSubmitVote = async (option: VoteOption): Promise<boolean> => {
-    if (!gameState?.currentQuestion) return false;
+  const handleSubmitVote = (option: VoteOption) => {
+    if (!gameState?.currentQuestion || !socketRef.current) return;
     setSubmittingVote(true);
     setVoteError(null);
-    try {
-      const { vote } = await submitParticipantVote({
-        sessionId: gameState.session.id,
-        questionId: gameState.currentQuestion.id,
-        selectedOption: option,
-      });
-      setGameState((prev) => (prev ? { ...prev, myCurrentVote: vote } : prev));
-      return true;
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setVoteError(err.message);
-        if (
-          err.code === 'ALREADY_VOTED' ||
-          err.code === 'VOTING_CLOSED' ||
-          err.code === 'WRONG_ROUND' ||
-          err.code === 'GAME_NOT_ACTIVE'
-        ) {
-          void loadParticipantState();
-        }
-      } else {
-        setVoteError('Network error while recording your vote. Please try again.');
-      }
-      return false;
-    } finally {
+    const sent = socketRef.current.sendVote(gameState.currentQuestion.id, option);
+    if (!sent) {
       setSubmittingVote(false);
+      setVoteError('Connection dropped briefly. Reconnecting—please tap again once connected.');
     }
   };
 
-  const handleHostAction = async (
+  const handleHostAction = (
     action: HostActionType,
     options?: { clearParticipants?: boolean }
   ) => {
-    setBusyHostAction(action);
-    setHostActionError(null);
-    try {
-      const updated = await triggerHostAction(action, options);
-      setHostData(updated);
-    } catch (err) {
-      setHostActionError(
-        err instanceof Error ? err.message : 'Failed to update the live session.'
-      );
-    } finally {
-      setBusyHostAction(null);
+    if (!socketRef.current) return;
+    setHostError(null);
+    const sent = socketRef.current.sendHostAction(action, options?.clearParticipants);
+    if (!sent) {
+      setHostError('WebSocket reconnecting—please retry in a moment.');
     }
   };
 
-  const isHostView = Boolean(profile?.role === 'host' && route === 'host');
+  const isHostView = Boolean(profile?.role === 'host' && view === 'host');
 
   return (
     <div className={isHostView ? 'min-h-screen bg-[#0b1120]' : 'min-h-screen bg-[#f5f6f8]'}>
@@ -360,105 +261,98 @@ export default function App() {
             ? [
                 {
                   label: 'Host Console',
-                  active: route === 'host',
-                  onClick: () => navigate('host'),
+                  active: view === 'host',
+                  onClick: () => handleSwitchView('host'),
                 },
                 {
                   label: 'Game Stage',
-                  active: route === 'play',
-                  onClick: () => navigate('play'),
+                  active: view === 'play',
+                  onClick: () => handleSwitchView('play'),
                 },
               ]
             : []
         }
-        actionLabel={profile ? 'Leave' : booting ? undefined : 'Host console'}
-        onAction={profile ? () => void handleLeave() : handleOpenHostModal}
+        actionLabel={
+          profile
+            ? 'Leave room'
+            : booting
+              ? undefined
+              : joinTab === 'create'
+                ? 'Join a room'
+                : 'Host a room'
+        }
+        onAction={
+          profile
+            ? () => void handleLeave()
+            : () => {
+                setEntryError(null);
+                setJoinTab((prev) => (prev === 'create' ? 'join' : 'create'));
+              }
+        }
       />
 
       {booting && (
         <main className="flex min-h-[calc(100vh-4rem)] flex-col items-center justify-center gap-3 px-4">
           <Loader2 className="h-6 w-6 animate-spin text-[#d94e00]" aria-hidden="true" />
-          <p className="text-sm text-[#4b5563]">Connecting to live room…</p>
+          <p className="text-sm text-[#4b5563]">Loading…</p>
         </main>
       )}
 
       {!booting && !profile && (
         <JoinScreen
-          status={publicStatus}
-          joining={joining}
-          error={joinError}
-          onJoin={handleJoin}
-          onOpenHostModal={handleOpenHostModal}
+          activeTab={joinTab}
+          onTabChange={setJoinTab}
+          initialRoomCode={initialRoomCode}
+          busy={entryBusy}
+          error={entryError}
+          notice={entryNotice}
+          onJoinRoom={handleJoinRoom}
+          onCreateRoom={handleCreateRoom}
         />
       )}
 
       {!booting && profile && (
         <>
-          {dataLoading && !(isHostView ? hostData : gameState) ? (
-            <main className="flex min-h-[calc(100vh-4rem)] flex-col items-center justify-center gap-3 px-4">
-              <Loader2
-                className={`h-6 w-6 animate-spin ${
-                  isHostView ? 'text-[#fb923c]' : 'text-[#d94e00]'
-                }`}
-                aria-hidden="true"
+          {isHostView ? (
+            hostData ? (
+              <HostDashboard
+                data={hostData}
+                connectionStatus={connectionStatus}
+                actionError={hostError}
+                onAction={handleHostAction}
+                onSync={() => socketRef.current?.requestSync()}
               />
-              <p className={`text-sm ${isHostView ? 'text-[#94a3b8]' : 'text-[#4b5563]'}`}>
-                Loading live session…
-              </p>
-            </main>
-          ) : dataError && !(isHostView ? hostData : gameState) ? (
-            <main className="mx-auto flex min-h-[calc(100vh-4rem)] max-w-lg flex-col items-center justify-center px-4 text-center">
-              <div
-                className={`w-full rounded-xl border p-8 ${
-                  isHostView
-                    ? 'border-[#24324d] bg-[#111a2e] text-white'
-                    : 'border-[#e2e6ec] bg-white text-[#0e1116]'
-                }`}
-              >
-                <h1 className="font-display text-xl font-bold">Could not load session</h1>
-                <p className={`mt-2 text-sm ${isHostView ? 'text-[#94a3b8]' : 'text-[#4b5563]'}`}>
-                  {dataError}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => (isHostView ? void loadHostState() : void loadParticipantState())}
-                  className="mt-6 inline-flex min-h-[42px] items-center gap-2 rounded-lg bg-[#e85d04] px-4 py-2 text-sm font-semibold text-white hover:bg-[#d94e00]"
-                >
-                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                  Retry
-                </button>
-              </div>
-            </main>
-          ) : isHostView && hostData ? (
-            <HostDashboard
-              data={hostData}
-              busyAction={busyHostAction}
-              actionError={hostActionError ?? dataError}
-              realtimeConnected={realtimeConnected}
-              onAction={handleHostAction}
-              onRefresh={() => void loadHostState()}
-            />
+            ) : (
+              <main className="flex min-h-[calc(100vh-4rem)] flex-col items-center justify-center gap-3 px-4">
+                <Loader2 className="h-6 w-6 animate-spin text-[#fb923c]" aria-hidden="true" />
+                <p className="text-sm text-[#94a3b8]">Connecting to room {profile.roomCode}…</p>
+              </main>
+            )
           ) : gameState ? (
             <ParticipantView
               state={gameState}
+              connectionStatus={connectionStatus}
+              nameAdjusted={profile.nameAdjusted}
               submittingVote={submittingVote}
-              voteError={voteError ?? dataError}
+              voteError={voteError}
               onSubmitVote={handleSubmitVote}
             />
-          ) : null}
+          ) : (
+            <main className="flex min-h-[calc(100vh-4rem)] flex-col items-center justify-center gap-4 px-4">
+              <Loader2 className="h-6 w-6 animate-spin text-[#d94e00]" aria-hidden="true" />
+              <p className="text-sm text-[#4b5563]">Syncing room {profile.roomCode}…</p>
+              <button
+                type="button"
+                onClick={() => socketRef.current?.requestSync()}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d5dbe3] bg-white px-3.5 py-2 text-xs font-medium text-[#0e1116] hover:bg-[#f5f6f8]"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Retry sync
+              </button>
+            </main>
+          )}
         </>
       )}
-
-      <HostAuthModal
-        open={hostModalOpen}
-        hostClaimed={publicStatus?.hostClaimed ?? false}
-        defaultName={profile?.displayName ?? ''}
-        busy={hostAuthBusy}
-        error={hostAuthError}
-        onClaim={handleClaimHost}
-        onLogin={handleLoginHost}
-        onClose={() => setHostModalOpen(false)}
-      />
     </div>
   );
 }
