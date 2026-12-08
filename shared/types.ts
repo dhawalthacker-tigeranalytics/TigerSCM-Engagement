@@ -1,0 +1,139 @@
+export type UserRole = 'host' | 'participant';
+
+export type GameStatus = 'waiting' | 'active' | 'ended';
+
+export type VoteOption = 'A' | 'B';
+
+export type HostActionType =
+  | 'start_game'
+  | 'open_voting'
+  | 'close_voting'
+  | 'reveal_results'
+  | 'hide_results'
+  | 'reveal_names'
+  | 'hide_names'
+  | 'next_round'
+  | 'end_game'
+  | 'reset_game';
+
+export interface UserProfile {
+  id: string;
+  displayName: string;
+  role: UserRole;
+  joinedAt: string;
+}
+
+export interface HostSetupStatus {
+  /** True when HOST_PASSCODE env var is set or a host already claimed this session */
+  hostClaimed: boolean;
+  /** True when controlled by server HOST_PASSCODE environment variable */
+  envPasscodeSet: boolean;
+  /** Total currently joined participants (count only — never names) */
+  participantCount: number;
+  gameStatus: GameStatus;
+}
+
+export interface GameSession {
+  id: string;
+  title: string;
+  status: GameStatus;
+  currentRound: number;
+  votingOpen: boolean;
+  resultsVisible: boolean;
+  namesVisible: boolean;
+  totalRounds: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Question {
+  id: string;
+  sessionId: string;
+  roundNumber: number;
+  title: string;
+  questionText: string;
+  optionA: string;
+  optionB: string;
+}
+
+export interface RoundAggregate {
+  questionId: string;
+  roundNumber: number;
+  optionACount: number;
+  optionBCount: number;
+  totalVotes: number;
+  optionAPercent: number;
+  optionBPercent: number;
+}
+
+export interface MyVote {
+  id: string;
+  questionId: string;
+  selectedOption: VoteOption;
+  createdAt: string;
+}
+
+/**
+ * Strictly sanitized payload sent to participants.
+ * NEVER includes other participants' names or individual vote choices.
+ */
+export interface ParticipantGameState {
+  profile: {
+    id: string;
+    displayName: string;
+    role: UserRole;
+  };
+  session: Omit<GameSession, 'namesVisible'>;
+  currentQuestion: Question | null;
+  myCurrentVote: MyVote | null;
+  /** Present ONLY when session.resultsVisible === true or session.status === 'ended'. */
+  currentResults: RoundAggregate | null;
+  /** Present ONLY when session.status === 'ended'. */
+  finalSummary: {
+    totalParticipants: number;
+    totalVotesSubmitted: number;
+    myVotesCount: number;
+    rounds: Array<{
+      question: Question;
+      results: RoundAggregate;
+      mySelectedOption: VoteOption | null;
+    }>;
+  } | null;
+}
+
+/**
+ * Host-only participant entry returned ONLY when namesVisible === true.
+ * Intentionally omits individual A/B vote selections per privacy rules.
+ */
+export interface RevealedParticipant {
+  id: string;
+  displayName: string;
+  joinedAt: string;
+  hasVotedCurrentRound: boolean;
+  totalRoundsVoted: number;
+}
+
+export interface HostDashboardState {
+  session: GameSession;
+  questions: Question[];
+  currentQuestion: Question | null;
+  stats: {
+    totalParticipants: number;
+    votedCurrentRound: number;
+    remainingCurrentRound: number;
+    participationPercent: number;
+    totalVotesAllRounds: number;
+  };
+  roundResults: RoundAggregate[];
+  currentResults: RoundAggregate | null;
+  /**
+   * Explicitly `null` whenever session.namesVisible === false so participant names
+   * are never transmitted over the network before the host clicks "Reveal Names".
+   */
+  revealedParticipants: RevealedParticipant[] | null;
+}
+
+export interface ApiErrorPayload {
+  error: string;
+  code?: string;
+}

@@ -1,0 +1,605 @@
+import { useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  Lock,
+  PartyPopper,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  GAME_SUBTITLE,
+  GAME_TITLE,
+  OFFICE_EDITION_QUESTIONS,
+} from '../../shared/questions';
+import type { ParticipantGameState, VoteOption } from '../../shared/types';
+import closingIllustration from '../assets/images/closing_celebration_1796716449669.jpg';
+import {
+  isSoundMuted,
+  playResultsRevealChord,
+  playSelectTick,
+  playVoteLockedChime,
+  setSoundMuted,
+} from '../lib/sound';
+import { ResultsChart } from './ResultsChart';
+import { RoundProgress } from './RoundProgress';
+
+interface ParticipantViewProps {
+  state: ParticipantGameState;
+  submittingVote: boolean;
+  voteError: string | null;
+  onSubmitVote: (option: VoteOption) => Promise<boolean>;
+}
+
+export function ParticipantView({
+  state,
+  submittingVote,
+  voteError,
+  onSubmitVote,
+}: ParticipantViewProps) {
+  const { profile, session, currentQuestion, myCurrentVote, currentResults, finalSummary } = state;
+  const [draftChoice, setDraftChoice] = useState<VoteOption | null>(null);
+  const [muted, setMuted] = useState<boolean>(isSoundMuted());
+  const [closingImgFailed, setClosingImgFailed] = useState(false);
+  const prevRevealRef = useRef<boolean>(session.resultsVisible);
+  const prevRoundRef = useRef<number>(session.currentRound);
+
+  // Reset local draft choice whenever the active round changes or vote is recorded
+  useEffect(() => {
+    if (prevRoundRef.current !== session.currentRound) {
+      prevRoundRef.current = session.currentRound;
+      setDraftChoice(null);
+    }
+  }, [session.currentRound]);
+
+  useEffect(() => {
+    if (myCurrentVote) {
+      setDraftChoice(null);
+    }
+  }, [myCurrentVote]);
+
+  // Subtle chime when the host flips results visible
+  useEffect(() => {
+    if (!prevRevealRef.current && session.resultsVisible && session.status === 'active') {
+      playResultsRevealChord();
+    }
+    prevRevealRef.current = session.resultsVisible;
+  }, [session.resultsVisible, session.status]);
+
+  const canVote =
+    session.status === 'active' &&
+    session.votingOpen &&
+    Boolean(currentQuestion) &&
+    !myCurrentVote;
+
+  // Keyboard shortcuts (A / B to select)
+  useEffect(() => {
+    if (!canVote || submittingVote) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey
+      ) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      if (key === 'a') {
+        setDraftChoice('A');
+        playSelectTick();
+      } else if (key === 'b') {
+        setDraftChoice('B');
+        playSelectTick();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [canVote, submittingVote]);
+
+  const handleToggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    setSoundMuted(next);
+  };
+
+  const handleConfirmVote = async () => {
+    if (!draftChoice || !canVote || submittingVote) return;
+    const ok = await onSubmitVote(draftChoice);
+    if (ok) {
+      playVoteLockedChime();
+    }
+  };
+
+  const firstName = profile.displayName.split(' ')[0] || profile.displayName;
+
+  const statusText =
+    session.status === 'waiting'
+      ? 'Waiting to start'
+      : session.status === 'ended'
+        ? 'Game complete'
+        : session.resultsVisible
+          ? 'Results revealed'
+          : session.votingOpen
+            ? myCurrentVote
+              ? 'Vote locked'
+              : 'Voting open'
+            : myCurrentVote
+              ? 'Voting closed'
+              : 'Starting soon';
+
+  return (
+    <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:py-12">
+      {/* Quiet participant meta bar */}
+      <div className="mb-6 flex items-center justify-between gap-4 text-xs text-[#64748b]">
+        <div className="truncate">
+          Welcome, <span className="font-medium text-[#0e1116]">{firstName}</span>
+          <span aria-hidden="true" className="mx-2 text-[#cbd5e1]">·</span>
+          <span>Anonymous voting</span>
+        </div>
+        <button
+          type="button"
+          onClick={handleToggleMute}
+          aria-label={muted ? 'Unmute sound effects' : 'Mute sound effects'}
+          className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-medium text-[#4b5563] transition-colors hover:bg-[#e9edf2] hover:text-[#0e1116] shrink-0"
+        >
+          {muted ? (
+            <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          <span className="hidden sm:inline">{muted ? 'Sound off' : 'Sound on'}</span>
+        </button>
+      </div>
+
+      <AnimatePresence mode="wait">
+        {/* 1. WAITING LOBBY */}
+        {session.status === 'waiting' && (
+          <motion.section
+            key="waiting"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+            className="rounded-2xl border border-[#e2e6ec] bg-white p-8 sm:p-12"
+          >
+            <div className="mx-auto max-w-xl text-center">
+              <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#fff4ec] text-[#d94e00]">
+                <Clock className="h-6 w-6" aria-hidden="true" />
+              </div>
+
+              <p className="mt-6 text-xs font-medium text-[#64748b]">
+                Supply Chain Consulting · Live Team Connect
+              </p>
+              <h1 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#0e1116] sm:text-4xl">
+                {GAME_TITLE}
+              </h1>
+              <p className="mt-3 text-base text-[#4b5563]">“{GAME_SUBTITLE}”</p>
+
+              <div className="mt-8 border-y border-[#e2e6ec] py-6">
+                <p className="font-display text-xl font-bold text-[#0e1116]">
+                  The host will start the game shortly.
+                </p>
+                <p className="mt-2 text-sm text-[#4b5563]">
+                  You’re checked in and ready. This screen updates automatically the moment Round 1
+                  opens—no need to refresh.
+                </p>
+              </div>
+
+              <div className="mt-7 text-left">
+                <p className="text-xs font-semibold text-[#4b5563]">Up next · 5 rounds</p>
+                <ul className="mt-3 divide-y divide-[#eef1f5]">
+                  {OFFICE_EDITION_QUESTIONS.map((q) => (
+                    <li
+                      key={q.roundNumber}
+                      className="flex items-center justify-between gap-4 py-2.5 text-sm"
+                    >
+                      <span className="font-medium text-[#0e1116]">{q.title}</span>
+                      <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                        Round {q.roundNumber}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </motion.section>
+        )}
+
+        {/* 2. ACTIVE GAME ROUND */}
+        {session.status === 'active' && currentQuestion && (
+          <motion.section
+            key={`round-${currentQuestion.id}-${session.votingOpen}-${session.resultsVisible}-${Boolean(myCurrentVote)}`}
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+            className="space-y-8"
+          >
+            <RoundProgress
+              currentRound={session.currentRound}
+              totalRounds={session.totalRounds}
+              statusLabel={statusText}
+            />
+
+            {/* Between-round / voting not opened yet transition */}
+            {!session.votingOpen && !session.resultsVisible && !myCurrentVote && (
+              <div className="rounded-2xl border border-[#e2e6ec] bg-white p-8 text-center sm:p-14">
+                <p className="font-mono text-xs font-semibold tabular-nums text-[#d94e00]">
+                  Round {currentQuestion.roundNumber} of {session.totalRounds}
+                </p>
+                <h1 className="mt-3 font-display text-3xl font-bold tracking-tight text-[#0e1116] sm:text-4xl">
+                  {currentQuestion.title}
+                </h1>
+                <p className="mx-auto mt-4 max-w-md text-sm leading-relaxed text-[#4b5563]">
+                  Get ready—waiting for the host to open voting for this round. Options will appear
+                  automatically.
+                </p>
+                <div className="mt-6 inline-flex items-center gap-2 text-xs font-medium text-[#64748b]">
+                  <Clock className="h-4 w-4 text-[#d94e00]" aria-hidden="true" />
+                  <span>Standing by for host</span>
+                </div>
+              </div>
+            )}
+
+            {/* Open voting: Large selectable A / B cards */}
+            {canVote && (
+              <div className="space-y-6">
+                <div>
+                  <h1 className="font-display text-3xl font-bold tracking-tight text-[#0e1116] sm:text-4xl">
+                    {currentQuestion.title}
+                  </h1>
+                  <p className="mt-2 text-lg font-medium text-[#4b5563]">
+                    {currentQuestion.questionText}
+                  </p>
+                </div>
+
+                <div
+                  className="grid grid-cols-1 items-stretch gap-4 md:grid-cols-2 md:gap-6"
+                  role="radiogroup"
+                  aria-label={`${currentQuestion.title} — choose Option A or Option B`}
+                >
+                  {/* Option A Card */}
+                  <motion.button
+                    type="button"
+                    role="radio"
+                    aria-checked={draftChoice === 'A'}
+                    whileTap={{ scale: 0.99 }}
+                    onClick={() => {
+                      setDraftChoice('A');
+                      playSelectTick();
+                    }}
+                    disabled={submittingVote}
+                    className={`group flex min-h-[210px] flex-col justify-between rounded-2xl border-2 p-6 text-left transition-colors duration-150 sm:p-8 ${
+                      draftChoice === 'A'
+                        ? 'border-[#1d4ed8] bg-[#eff6ff]'
+                        : 'border-[#e2e6ec] bg-white hover:border-[#93c5fd] hover:bg-[#f8fbff]'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-3">
+                      <span
+                        className={`flex h-11 w-11 items-center justify-center rounded-xl font-mono text-lg font-semibold transition-colors ${
+                          draftChoice === 'A'
+                            ? 'bg-[#1d4ed8] text-white'
+                            : 'bg-[#eff6ff] text-[#1d4ed8] group-hover:bg-[#dbeafe]'
+                        }`}
+                      >
+                        A
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                          draftChoice === 'A' ? 'text-[#1d4ed8]' : 'text-[#64748b]'
+                        }`}
+                      >
+                        {draftChoice === 'A' ? (
+                          <>
+                            <Check className="h-4 w-4" aria-hidden="true" />
+                            Selected
+                          </>
+                        ) : (
+                          'Choose A'
+                        )}
+                      </span>
+                    </div>
+
+                    <p className="mt-6 text-lg font-semibold leading-snug text-[#0e1116] sm:text-xl">
+                      {currentQuestion.optionA}
+                    </p>
+                  </motion.button>
+
+                  {/* Option B Card */}
+                  <motion.button
+                    type="button"
+                    role="radio"
+                    aria-checked={draftChoice === 'B'}
+                    whileTap={{ scale: 0.99 }}
+                    onClick={() => {
+                      setDraftChoice('B');
+                      playSelectTick();
+                    }}
+                    disabled={submittingVote}
+                    className={`group flex min-h-[210px] flex-col justify-between rounded-2xl border-2 p-6 text-left transition-colors duration-150 sm:p-8 ${
+                      draftChoice === 'B'
+                        ? 'border-[#d94e00] bg-[#fff4ec]'
+                        : 'border-[#e2e6ec] bg-white hover:border-[#fdba74] hover:bg-[#fffaf6]'
+                    }`}
+                  >
+                    <div className="flex w-full items-center justify-between gap-3">
+                      <span
+                        className={`flex h-11 w-11 items-center justify-center rounded-xl font-mono text-lg font-semibold transition-colors ${
+                          draftChoice === 'B'
+                            ? 'bg-[#d94e00] text-white'
+                            : 'bg-[#fff4ec] text-[#d94e00] group-hover:bg-[#ffedd5]'
+                        }`}
+                      >
+                        B
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                          draftChoice === 'B' ? 'text-[#d94e00]' : 'text-[#64748b]'
+                        }`}
+                      >
+                        {draftChoice === 'B' ? (
+                          <>
+                            <Check className="h-4 w-4" aria-hidden="true" />
+                            Selected
+                          </>
+                        ) : (
+                          'Choose B'
+                        )}
+                      </span>
+                    </div>
+
+                    <p className="mt-6 text-lg font-semibold leading-snug text-[#0e1116] sm:text-xl">
+                      {currentQuestion.optionB}
+                    </p>
+                  </motion.button>
+                </div>
+
+                {voteError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-xl border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]"
+                  >
+                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>{voteError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-col items-stretch justify-between gap-4 border-t border-[#e2e6ec] pt-5 sm:flex-row sm:items-center">
+                  <p className="text-xs text-[#64748b]">
+                    Once submitted, your vote is locked and cannot be changed.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleConfirmVote}
+                    disabled={!draftChoice || submittingVote}
+                    className={`min-h-[48px] rounded-xl px-7 py-3 text-sm font-semibold text-white whitespace-nowrap transition-colors disabled:opacity-45 ${
+                      draftChoice === 'A'
+                        ? 'bg-[#1d4ed8] hover:bg-[#1e40af]'
+                        : draftChoice === 'B'
+                          ? 'bg-[#d94e00] hover:bg-[#b84200]'
+                          : 'bg-[#0e1116]'
+                    }`}
+                  >
+                    {submittingVote
+                      ? 'Locking vote…'
+                      : draftChoice
+                        ? `Lock in Option ${draftChoice}`
+                        : 'Select an option above'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Vote locked, waiting for host to reveal aggregate results */}
+            {myCurrentVote && !session.resultsVisible && (
+              <div className="rounded-2xl border border-[#e2e6ec] bg-white p-8 sm:p-10">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#15803d]">
+                  <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>Vote locked! Waiting for the results…</span>
+                </div>
+
+                <h1 className="mt-4 font-display text-2xl font-bold tracking-tight text-[#0e1116] sm:text-3xl">
+                  {currentQuestion.title}
+                </h1>
+                <p className="mt-1.5 text-sm text-[#4b5563]">
+                  Your selection has been securely recorded. Only aggregate team percentages will be
+                  shown when the host reveals results.
+                </p>
+
+                <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {(['A', 'B'] as const).map((letter) => {
+                    const isMine = myCurrentVote.selectedOption === letter;
+                    const text = letter === 'A' ? currentQuestion.optionA : currentQuestion.optionB;
+                    return (
+                      <div
+                        key={letter}
+                        className={`rounded-xl border p-5 transition-opacity ${
+                          isMine
+                            ? letter === 'A'
+                              ? 'border-[#1d4ed8] bg-[#eff6ff]'
+                              : 'border-[#d94e00] bg-[#fff4ec]'
+                            : 'border-[#e2e6ec] bg-[#f8f9fb] opacity-60'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-xs font-semibold">
+                          <span
+                            className={
+                              letter === 'A' ? 'text-[#1d4ed8]' : 'text-[#d94e00]'
+                            }
+                          >
+                            Option {letter}
+                          </span>
+                          {isMine && (
+                            <span className="inline-flex items-center gap-1 text-[#0e1116]">
+                              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                              Your locked vote
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-2.5 text-sm font-medium leading-relaxed text-[#0e1116]">
+                          {text}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <p className="mt-6 text-xs text-[#64748b]">
+                  {session.votingOpen
+                    ? 'Voting is still open for teammates. Refreshing this page keeps your vote saved.'
+                    : 'Voting is now closed. Waiting for the host to reveal the split.'}
+                </p>
+              </div>
+            )}
+
+            {/* Aggregate Results Revealed */}
+            {session.resultsVisible && currentResults && (
+              <div className="rounded-2xl border border-[#e2e6ec] bg-white p-6 sm:p-10">
+                <div className="border-b border-[#e2e6ec] pb-5">
+                  <p className="text-xs font-semibold text-[#d94e00]">
+                    Round {currentQuestion.roundNumber} Results · Aggregate split
+                  </p>
+                  <h1 className="mt-1.5 font-display text-2xl font-bold tracking-tight text-[#0e1116] sm:text-3xl">
+                    {currentQuestion.title}
+                  </h1>
+                  <p className="mt-1 text-sm text-[#64748b]">
+                    {myCurrentVote
+                      ? `You voted for Option ${myCurrentVote.selectedOption}. Individual responses remain private.`
+                      : 'Individual responses remain private.'}
+                  </p>
+                </div>
+
+                <div className="mt-6">
+                  <ResultsChart
+                    optionALabel={currentQuestion.optionA}
+                    optionBLabel={currentQuestion.optionB}
+                    results={currentResults}
+                    myChoice={myCurrentVote?.selectedOption ?? null}
+                    tone="light"
+                  />
+                </div>
+
+                <p className="mt-7 border-t border-[#eef1f5] pt-4 text-xs text-[#64748b]">
+                  {session.currentRound < session.totalRounds
+                    ? 'Waiting for the host to move to the next round.'
+                    : 'Final round results shown. Waiting for the host to wrap up the session.'}
+                </p>
+              </div>
+            )}
+          </motion.section>
+        )}
+
+        {/* 3. CLOSING SCREEN AFTER FINAL ROUND */}
+        {session.status === 'ended' && (
+          <motion.section
+            key="ended"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.3, ease: [0.16, 1, 0.3, 1] }}
+            className="space-y-8"
+          >
+            <div className="overflow-hidden rounded-2xl border border-[#e2e6ec] bg-white">
+              <div className="grid grid-cols-1 items-stretch lg:grid-cols-12">
+                <div className="flex flex-col justify-center p-8 lg:col-span-7 lg:p-10">
+                  <p className="text-xs font-semibold text-[#d94e00]">
+                    Session complete · Thanks for playing
+                  </p>
+                  <h1 className="mt-2 font-display text-3xl font-bold tracking-tight text-[#0e1116] sm:text-4xl">
+                    And that’s a wrap on the office dilemmas!
+                  </h1>
+                  <p className="mt-3 text-sm leading-relaxed text-[#4b5563]">
+                    No matter whether you picked 5 PM logouts, chaotic weekly requirements, or the
+                    mysterious missing decimal in your dashboard—thanks for bringing the energy to
+                    today’s Supply Chain Consulting connect.
+                  </p>
+                </div>
+                <div className="border-t border-[#e2e6ec] lg:col-span-5 lg:border-t-0 lg:border-l">
+                  {!closingImgFailed ? (
+                    <img
+                      src={closingIllustration}
+                      alt="Two stylized coffee mugs clinking surrounded by geometric shipping route arcs and chart accents"
+                      referrerPolicy="no-referrer"
+                      onError={() => setClosingImgFailed(true)}
+                      className="h-52 w-full object-cover lg:h-full"
+                    />
+                  ) : (
+                    <div className="flex h-52 w-full items-center justify-center bg-[#f5f6f8] lg:h-full">
+                      <PartyPopper className="h-12 w-12 text-[#d94e00]" aria-hidden="true" />
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {finalSummary && (
+                <dl className="grid grid-cols-1 divide-y divide-[#e2e6ec] border-t border-[#e2e6ec] sm:grid-cols-3 sm:divide-x sm:divide-y-0">
+                  <div className="px-6 py-5">
+                    <dt className="text-xs font-medium text-[#64748b]">Team members joined</dt>
+                    <dd className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0e1116]">
+                      {finalSummary.totalParticipants}
+                    </dd>
+                  </div>
+                  <div className="px-6 py-5">
+                    <dt className="text-xs font-medium text-[#64748b]">Total votes cast</dt>
+                    <dd className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0e1116]">
+                      {finalSummary.totalVotesSubmitted}
+                    </dd>
+                  </div>
+                  <div className="px-6 py-5">
+                    <dt className="text-xs font-medium text-[#64748b]">Your participation</dt>
+                    <dd className="mt-1 font-mono text-2xl font-semibold tabular-nums text-[#0e1116]">
+                      {finalSummary.myVotesCount} / {session.totalRounds}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+            </div>
+
+            {finalSummary && finalSummary.rounds.length > 0 && (
+              <div className="space-y-4">
+                <div className="flex items-baseline justify-between gap-2">
+                  <h2 className="font-display text-xl font-bold text-[#0e1116]">
+                    Final team splits
+                  </h2>
+                  <span className="text-xs text-[#64748b]">Aggregate percentages only</span>
+                </div>
+
+                <div className="divide-y divide-[#e2e6ec] rounded-2xl border border-[#e2e6ec] bg-white">
+                  {finalSummary.rounds.map(({ question, results, mySelectedOption }) => (
+                    <div key={question.id} className="p-6 sm:p-7">
+                      <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+                        <div>
+                          <span className="font-mono text-xs font-semibold tabular-nums text-[#d94e00]">
+                            Round {question.roundNumber}
+                          </span>
+                          <h3 className="font-display text-lg font-bold text-[#0e1116]">
+                            {question.title}
+                          </h3>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums text-[#64748b]">
+                          {results.totalVotes} {results.totalVotes === 1 ? 'vote' : 'votes'}
+                        </span>
+                      </div>
+                      <ResultsChart
+                        optionALabel={question.optionA}
+                        optionBLabel={question.optionB}
+                        results={results}
+                        myChoice={mySelectedOption}
+                        compact
+                      />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </motion.section>
+        )}
+      </AnimatePresence>
+    </main>
+  );
+}
