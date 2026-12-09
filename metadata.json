@@ -1,6 +1,6 @@
 {
   "name": "Would You Rather – The Office Edition",
-  "description": "Zero-setup live team-connect voting game. Participants enter their name to play while the host runs 5 rounds with real-time results.",
+  "description": "Zero-setup live team-connect voting game. Participants enter their name to play while the host runs 8 scenarios with real-time results.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

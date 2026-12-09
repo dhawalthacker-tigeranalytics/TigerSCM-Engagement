@@ -13,10 +13,10 @@ import {
 import {
   GAME_SUBTITLE,
   GAME_TITLE,
-  OFFICE_EDITION_QUESTIONS,
 } from '../../shared/questions.ts';
 import type { ParticipantGameState, VoteOption } from '../../shared/types.ts';
 import closingIllustration from '../assets/images/closing_celebration_1796716449669.jpg';
+import { SCENARIO_IMAGES } from '../lib/scenarioImages.ts';
 import {
   isSoundMuted,
   playResultsRevealChord,
@@ -139,6 +139,7 @@ export function ParticipantView({
                 : 'Starting soon';
 
   const isInRound = (session.status === 'active' || session.status === 'paused') && Boolean(currentQuestion);
+  const scenarioMedia = currentQuestion ? SCENARIO_IMAGES[currentQuestion.roundNumber] : undefined;
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-8 sm:px-6 lg:py-12">
@@ -219,7 +220,7 @@ export function ParticipantView({
               </h1>
               <p className="mt-3 text-base text-[#4b5563]">“{GAME_SUBTITLE}”</p>
 
-              <div className="mt-8 border-y border-[#e2e6ec] py-6">
+              <div className="mt-8 border-t border-[#e2e6ec] pt-6">
                 <p className="font-display text-xl font-bold text-[#0e1116]">
                   The host will start the game shortly.
                 </p>
@@ -227,23 +228,6 @@ export function ParticipantView({
                   You’re connected via live WebSocket. Round 1 will appear automatically when the
                   host starts—no refresh needed.
                 </p>
-              </div>
-
-              <div className="mt-7 text-left">
-                <p className="text-xs font-semibold text-[#4b5563]">Up next · 5 rounds</p>
-                <ul className="mt-3 divide-y divide-[#eef1f5]">
-                  {OFFICE_EDITION_QUESTIONS.map((q) => (
-                    <li
-                      key={q.roundNumber}
-                      className="flex items-center justify-between gap-4 py-2.5 text-sm"
-                    >
-                      <span className="font-medium text-[#0e1116]">{q.title}</span>
-                      <span className="font-mono text-xs tabular-nums text-[#64748b]">
-                        Round {q.roundNumber}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
               </div>
             </div>
           </motion.section>
@@ -295,11 +279,10 @@ export function ParticipantView({
                     Round {currentQuestion.roundNumber} of {session.totalRounds}
                   </p>
                   <h1 className="mt-3 font-display text-3xl font-bold tracking-tight text-[#0e1116] sm:text-4xl">
-                    {currentQuestion.title}
+                    Voting is currently closed
                   </h1>
                   <p className="mx-auto mt-4 max-w-md text-sm leading-relaxed text-[#4b5563]">
-                    Voting is currently closed for this round. Waiting for the host to open voting
-                    or reveal the results.
+                    Waiting for the host to open voting for this round or reveal the results.
                   </p>
                   <div className="mt-6 inline-flex items-center gap-2 text-xs font-medium text-[#64748b]">
                     <Clock className="h-4 w-4 text-[#d94e00]" aria-hidden="true" />
@@ -336,39 +319,51 @@ export function ParticipantView({
                       playSelectTick();
                     }}
                     disabled={submittingVote}
-                    className={`group flex min-h-[210px] flex-col justify-between rounded-2xl border-2 p-6 text-left transition-colors duration-150 sm:p-8 ${
+                    className={`group flex min-h-[240px] flex-col justify-between rounded-2xl border-2 p-5 text-left transition-colors duration-150 sm:p-6 ${
                       draftChoice === 'A'
                         ? 'border-[#1d4ed8] bg-[#eff6ff]'
                         : 'border-[#e2e6ec] bg-white hover:border-[#93c5fd] hover:bg-[#f8fbff]'
                     }`}
                   >
-                    <div className="flex w-full items-center justify-between gap-3">
-                      <span
-                        className={`flex h-11 w-11 items-center justify-center rounded-xl font-mono text-lg font-semibold transition-colors ${
-                          draftChoice === 'A'
-                            ? 'bg-[#1d4ed8] text-white'
-                            : 'bg-[#eff6ff] text-[#1d4ed8] group-hover:bg-[#dbeafe]'
-                        }`}
-                      >
-                        A
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                          draftChoice === 'A' ? 'text-[#1d4ed8]' : 'text-[#64748b]'
-                        }`}
-                      >
-                        {draftChoice === 'A' ? (
-                          <>
-                            <Check className="h-4 w-4" aria-hidden="true" />
-                            Selected
-                          </>
-                        ) : (
-                          'Choose A'
-                        )}
-                      </span>
+                    <div className="w-full">
+                      <div className="flex w-full items-center justify-between gap-3">
+                        <span
+                          className={`flex h-10 w-10 items-center justify-center rounded-xl font-mono text-base font-semibold transition-colors ${
+                            draftChoice === 'A'
+                              ? 'bg-[#1d4ed8] text-white'
+                              : 'bg-[#eff6ff] text-[#1d4ed8] group-hover:bg-[#dbeafe]'
+                          }`}
+                        >
+                          A
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                            draftChoice === 'A' ? 'text-[#1d4ed8]' : 'text-[#64748b]'
+                          }`}
+                        >
+                          {draftChoice === 'A' ? (
+                            <>
+                              <Check className="h-4 w-4" aria-hidden="true" />
+                              Selected
+                            </>
+                          ) : (
+                            'Choose A'
+                          )}
+                        </span>
+                      </div>
+
+                      {scenarioMedia && (
+                        <div className="mt-4 aspect-[3/2] w-full overflow-hidden rounded-xl border border-[#e2e6ec]/80 bg-[#f8f9fb]">
+                          <img
+                            src={scenarioMedia.optionA}
+                            alt={scenarioMedia.altA}
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                          />
+                        </div>
+                      )}
                     </div>
 
-                    <p className="mt-6 text-lg font-semibold leading-snug text-[#0e1116] sm:text-xl">
+                    <p className="mt-4 text-lg font-semibold leading-snug text-[#0e1116]">
                       {currentQuestion.optionA}
                     </p>
                   </motion.button>
@@ -384,39 +379,51 @@ export function ParticipantView({
                       playSelectTick();
                     }}
                     disabled={submittingVote}
-                    className={`group flex min-h-[210px] flex-col justify-between rounded-2xl border-2 p-6 text-left transition-colors duration-150 sm:p-8 ${
+                    className={`group flex min-h-[240px] flex-col justify-between rounded-2xl border-2 p-5 text-left transition-colors duration-150 sm:p-6 ${
                       draftChoice === 'B'
                         ? 'border-[#d94e00] bg-[#fff4ec]'
                         : 'border-[#e2e6ec] bg-white hover:border-[#fdba74] hover:bg-[#fffaf6]'
                     }`}
                   >
-                    <div className="flex w-full items-center justify-between gap-3">
-                      <span
-                        className={`flex h-11 w-11 items-center justify-center rounded-xl font-mono text-lg font-semibold transition-colors ${
-                          draftChoice === 'B'
-                            ? 'bg-[#d94e00] text-white'
-                            : 'bg-[#fff4ec] text-[#d94e00] group-hover:bg-[#ffedd5]'
-                        }`}
-                      >
-                        B
-                      </span>
-                      <span
-                        className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-                          draftChoice === 'B' ? 'text-[#d94e00]' : 'text-[#64748b]'
-                        }`}
-                      >
-                        {draftChoice === 'B' ? (
-                          <>
-                            <Check className="h-4 w-4" aria-hidden="true" />
-                            Selected
-                          </>
-                        ) : (
-                          'Choose B'
-                        )}
-                      </span>
+                    <div className="w-full">
+                      <div className="flex w-full items-center justify-between gap-3">
+                        <span
+                          className={`flex h-10 w-10 items-center justify-center rounded-xl font-mono text-base font-semibold transition-colors ${
+                            draftChoice === 'B'
+                              ? 'bg-[#d94e00] text-white'
+                              : 'bg-[#fff4ec] text-[#d94e00] group-hover:bg-[#ffedd5]'
+                          }`}
+                        >
+                          B
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
+                            draftChoice === 'B' ? 'text-[#d94e00]' : 'text-[#64748b]'
+                          }`}
+                        >
+                          {draftChoice === 'B' ? (
+                            <>
+                              <Check className="h-4 w-4" aria-hidden="true" />
+                              Selected
+                            </>
+                          ) : (
+                            'Choose B'
+                          )}
+                        </span>
+                      </div>
+
+                      {scenarioMedia && (
+                        <div className="mt-4 aspect-[3/2] w-full overflow-hidden rounded-xl border border-[#e2e6ec]/80 bg-[#f8f9fb]">
+                          <img
+                            src={scenarioMedia.optionB}
+                            alt={scenarioMedia.altB}
+                            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+                          />
+                        </div>
+                      )}
                     </div>
 
-                    <p className="mt-6 text-lg font-semibold leading-snug text-[#0e1116] sm:text-xl">
+                    <p className="mt-4 text-lg font-semibold leading-snug text-[#0e1116]">
                       {currentQuestion.optionB}
                     </p>
                   </motion.button>
@@ -465,25 +472,53 @@ export function ParticipantView({
               <div className="rounded-2xl border border-[#e2e6ec] bg-white p-8 sm:p-10">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#15803d]">
                   <Lock className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Vote locked! Waiting for the results…</span>
+                  <span>
+                    {session.votingOpen
+                      ? 'Vote locked! Waiting for the results…'
+                      : 'Voting closed · Your vote is safely recorded'}
+                  </span>
                 </div>
 
-                <h1 className="mt-4 font-display text-2xl font-bold tracking-tight text-[#0e1116] sm:text-3xl">
-                  {currentQuestion.title}
-                </h1>
-                <p className="mt-1.5 text-sm text-[#4b5563]">
-                  Your selection has been recorded. Only aggregate team percentages will be shown
-                  when the host reveals results.
-                </p>
+                {session.votingOpen ? (
+                  <>
+                    <h1 className="mt-4 font-display text-2xl font-bold tracking-tight text-[#0e1116] sm:text-3xl">
+                      {currentQuestion.title}
+                    </h1>
+                    <p className="mt-1.5 text-sm text-[#4b5563]">
+                      Your selection has been recorded. Only aggregate team percentages will be shown
+                      when the host reveals results.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <h1 className="mt-4 font-display text-2xl font-bold tracking-tight text-[#0e1116] sm:text-3xl">
+                      Round {currentQuestion.roundNumber} of {session.totalRounds}
+                    </h1>
+                    <p className="mt-1.5 text-sm text-[#4b5563]">
+                      Voting has stopped for this round. Waiting for the host to reveal results or
+                      move on.
+                    </p>
+                  </>
+                )}
 
                 <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
                   {(['A', 'B'] as const).map((letter) => {
                     const isMine = myCurrentVote.selectedOption === letter;
                     const text = letter === 'A' ? currentQuestion.optionA : currentQuestion.optionB;
+                    const imageSrc = scenarioMedia
+                      ? letter === 'A'
+                        ? scenarioMedia.optionA
+                        : scenarioMedia.optionB
+                      : null;
+                    const imageAlt = scenarioMedia
+                      ? letter === 'A'
+                        ? scenarioMedia.altA
+                        : scenarioMedia.altB
+                      : '';
                     return (
                       <div
                         key={letter}
-                        className={`rounded-xl border p-5 transition-opacity ${
+                        className={`flex flex-col rounded-xl border p-5 transition-opacity ${
                           isMine
                             ? letter === 'A'
                               ? 'border-[#1d4ed8] bg-[#eff6ff]'
@@ -502,7 +537,16 @@ export function ParticipantView({
                             </span>
                           )}
                         </div>
-                        <p className="mt-2.5 text-sm font-medium leading-relaxed text-[#0e1116]">
+                        {imageSrc && (
+                          <div className="mt-3 aspect-[3/2] w-full overflow-hidden rounded-lg border border-[#e2e6ec]/80 bg-white">
+                            <img
+                              src={imageSrc}
+                              alt={imageAlt}
+                              className="h-full w-full object-cover"
+                            />
+                          </div>
+                        )}
+                        <p className="mt-3 text-sm font-medium leading-relaxed text-[#0e1116]">
                           {text}
                         </p>
                       </div>
@@ -576,9 +620,8 @@ export function ParticipantView({
                     And that’s a wrap on the office dilemmas!
                   </h1>
                   <p className="mt-3 text-sm leading-relaxed text-[#4b5563]">
-                    No matter whether you picked 5 PM logouts, chaotic weekly requirements, or the
-                    mysterious missing decimal in your dashboard—thanks for bringing the energy to
-                    today’s team connect.
+                    No matter whether you picked 5 PM logouts, chaotic weekly requirements, or
+                    fixing a 100-slide deck—thanks for bringing the energy to today’s team connect.
                   </p>
                 </div>
                 <div className="border-t border-[#e2e6ec] lg:col-span-5 lg:border-t-0 lg:border-l">

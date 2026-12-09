@@ -139,7 +139,7 @@ export function ResultsChart({
                   {results.optionAPercent}%
                 </div>
                 <div className={`font-mono text-xs tabular-nums ${isDark ? 'text-[#94a3b8]' : 'text-[#64748b]'}`}>
-                  {results.optionACount} {results.optionACount === 1 ? 'vote' : 'votes'}
+                  ({results.optionACount} {results.optionACount === 1 ? 'person' : 'people'})
                 </div>
               </div>
             </div>
@@ -196,7 +196,7 @@ export function ResultsChart({
                   {results.optionBPercent}%
                 </div>
                 <div className={`font-mono text-xs tabular-nums ${isDark ? 'text-[#94a3b8]' : 'text-[#64748b]'}`}>
-                  {results.optionBCount} {results.optionBCount === 1 ? 'vote' : 'votes'}
+                  ({results.optionBCount} {results.optionBCount === 1 ? 'person' : 'people'})
                 </div>
               </div>
             </div>
@@ -287,7 +287,7 @@ export function ResultsChart({
                   )}
                 </div>
                 <span className={`font-mono text-lg font-semibold tabular-nums ${isDark ? 'text-white' : 'text-[#0e1116]'}`}>
-                  {results.optionAPercent}% ({results.optionACount})
+                  {results.optionAPercent}% ({results.optionACount} {results.optionACount === 1 ? 'person' : 'people'})
                 </span>
               </div>
               <p className={`mt-1.5 text-sm leading-snug ${isDark ? 'text-[#cbd5e1]' : 'text-[#374151]'}`}>
@@ -305,7 +305,7 @@ export function ResultsChart({
                   )}
                 </div>
                 <span className={`font-mono text-lg font-semibold tabular-nums ${isDark ? 'text-white' : 'text-[#0e1116]'}`}>
-                  {results.optionBPercent}% ({results.optionBCount})
+                  {results.optionBPercent}% ({results.optionBCount} {results.optionBCount === 1 ? 'person' : 'people'})
                 </span>
               </div>
               <p className={`mt-1.5 text-sm leading-snug ${isDark ? 'text-[#cbd5e1]' : 'text-[#374151]'}`}>

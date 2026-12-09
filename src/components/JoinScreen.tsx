@@ -5,7 +5,6 @@ import { normalizeRoomCode, ROOM_CODE_REGEX } from '../../shared/protocol.ts';
 import {
   GAME_SUBTITLE,
   GAME_TITLE,
-  OFFICE_EDITION_QUESTIONS,
 } from '../../shared/questions.ts';
 import type { RoomMeta } from '../../shared/types.ts';
 import heroIllustration from '../assets/images/office_dilemma_hero_1796716449649.jpg';
@@ -116,7 +115,7 @@ export function JoinScreen({
         >
           <p className="text-sm font-medium text-[#4b5563]">
             Team Connect <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span> Live
-            Multiplayer <span aria-hidden="true" className="mx-1.5 text-[#94a3b8]">·</span> 5 Rounds
+            Multiplayer
           </p>
 
           <h1 className="mt-4 font-display text-4xl font-bold leading-[1.08] tracking-tight text-[#0e1116] sm:text-5xl">
@@ -337,37 +336,11 @@ export function JoinScreen({
               <div className="flex h-64 w-full flex-col items-center justify-center gap-3 bg-[#eef1f5] p-8 text-center sm:h-80 lg:h-full">
                 <Scale className="h-12 w-12 text-[#1d4ed8]" aria-hidden="true" />
                 <p className="font-display text-lg font-bold text-[#0e1116]">Option A vs. Option B</p>
-                <p className="text-xs text-[#4b5563]">Five consulting dilemmas, zero easy answers.</p>
+                <p className="text-xs text-[#4b5563]">Office dilemmas, zero easy answers.</p>
               </div>
             )}
           </div>
         </motion.div>
-      </section>
-
-      {/* Five Rounds Preview Strip */}
-      <section className="mt-14 border-t border-[#e2e6ec] pt-10 lg:mt-20 lg:pt-12">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-display text-xl font-bold tracking-tight text-[#0e1116]">
-            Today’s five rounds
-          </h2>
-          <span className="font-mono text-xs tabular-nums text-[#64748b]">
-            5–10 min · Anonymous voting
-          </span>
-        </div>
-
-        <ol className="mt-6 grid grid-cols-1 gap-x-8 gap-y-5 sm:grid-cols-2 lg:grid-cols-5">
-          {OFFICE_EDITION_QUESTIONS.map((q) => (
-            <li key={q.roundNumber} className="border-t border-[#e2e6ec] pt-3.5">
-              <div className="font-mono text-xs font-semibold tabular-nums text-[#d94e00]">
-                0{q.roundNumber}
-              </div>
-              <div className="mt-1 font-display text-base font-bold leading-snug text-[#0e1116]">
-                {q.title}
-              </div>
-              <p className="mt-1 text-xs text-[#64748b]">Revealed live by host</p>
-            </li>
-          ))}
-        </ol>
       </section>
     </main>
   );
