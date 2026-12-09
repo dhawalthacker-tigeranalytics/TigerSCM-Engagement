@@ -99,21 +99,41 @@ async function apiFetch<T>(
 
   if (!response.ok) {
     const err = (payload ?? {}) as Partial<ApiErrorPayload>;
+    const fallbackMessage =
+      response.status === 429 || err.code === 'QUOTA_EXCEEDED'
+        ? 'Free-tier limit reached temporarily. Please wait a moment and try again.'
+        : `Request failed (${response.status}).`;
+    const message = extractErrorMessage(payload, fallbackMessage);
     if (response.status === 429 || err.code === 'QUOTA_EXCEEDED') {
-      throw new ApiError(
-        err.error ?? 'Free-tier limit reached temporarily. Please wait a moment and try again.',
-        response.status,
-        err.code ?? 'QUOTA_EXCEEDED'
-      );
+      throw new ApiError(message, response.status, err.code ?? 'QUOTA_EXCEEDED');
     }
-    throw new ApiError(
-      err.error ?? `Request failed (${response.status}).`,
-      response.status,
-      err.code
-    );
+    throw new ApiError(message, response.status, err.code);
   }
 
   return payload as T;
+}
+
+function extractErrorMessage(data: unknown, fallback: string): string {
+  if (!data || typeof data !== 'object') {
+    return fallback;
+  }
+  const record = data as { error?: unknown; message?: unknown };
+  const raw = record.error !== undefined ? record.error : record.message;
+  if (typeof raw === 'string' && raw.trim()) {
+    return raw;
+  }
+  if (raw && typeof raw === 'object') {
+    const nested = (raw as { message?: unknown }).message;
+    if (typeof nested === 'string' && nested.trim()) {
+      return nested;
+    }
+    try {
+      return JSON.stringify(raw);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
 }
 
 export interface ResumeSessionResponse {
@@ -296,7 +316,10 @@ export class RoomSocketClient {
           this.callbacks.onVoteAck(parsed.vote);
           break;
         case 'error':
-          this.callbacks.onError(parsed.code, parsed.error);
+          this.callbacks.onError(
+            parsed.code,
+            extractErrorMessage(parsed, 'Something went wrong. Please retry.')
+          );
           break;
         case 'room_closed':
           this.disposed = true;

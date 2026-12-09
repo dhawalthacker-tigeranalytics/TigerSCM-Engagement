@@ -50,7 +50,7 @@ import type {
  */
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = Number(process.env.PORT ?? 3000);
+const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const SESSION_COOKIE_NAME = 'wyr_session';
 const SESSION_COOKIE_MAX_AGE = 60 * 60 * 3;
@@ -860,21 +860,30 @@ function handleLocalHostAction(
 }
 
 async function startServer(): Promise<void> {
-  const distDir = path.resolve(__dirname, 'dist');
-  const useProdStatic = IS_PROD && fs.existsSync(path.join(distDir, 'index.html'));
+  if (IS_PROD) {
+    const candidateDirs = [
+      path.resolve(__dirname, 'dist/client'),
+      path.resolve(__dirname, 'dist'),
+    ];
+    const staticDir =
+      candidateDirs.find((dir) => fs.existsSync(path.join(dir, 'index.html'))) ??
+      path.resolve(__dirname, 'dist');
 
-  if (!useProdStatic) {
+    app.use(express.static(staticDir));
+    app.get('*', (req, res, next) => {
+      if (req.path.startsWith('/api')) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(staticDir, 'index.html'));
+    });
+  } else {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
-    app.use(express.static(distDir, { index: false }));
-    app.get('/{*splat}', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
   }
 
   const server = http.createServer(app);
